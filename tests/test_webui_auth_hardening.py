@@ -201,3 +201,28 @@ def test_rejected_api_credentials_still_blacklist_the_ip(auth_root):
         client.get("/api/sessions", headers={"Authorization": "Bearer not-a-real-token-value-0000000000"})
 
     assert webui_security._get_ip_blacklist() != []
+
+
+def test_failed_password_keeps_two_factor_field(auth_root, monkeypatch):
+    auth_mod.create_user("fictional-user", PASSWORD)
+    monkeypatch.setattr(webui_security, "_totp_enabled", lambda: True)
+    response = server.app.test_client().post("/login", data={"username": "fictional-user", "password": "wrong-password"})
+    assert response.status_code == 200
+    assert b"Credentials did not match" in response.data
+    assert b'name="totp_code"' in response.data
+
+
+def test_recovery_code_survives_mistyped_password(auth_root, monkeypatch):
+    auth_mod.create_user("fictional-user", PASSWORD)
+    monkeypatch.setattr(webui_security, "_totp_enabled", lambda: True)
+    webui_security._persist_recovery_hashes([webui_security._hash_code("FICT-REC0-VERY")])
+    client = server.app.test_client()
+    form = {"username": "fictional-user", "recovery_code": "FICT-REC0-VERY"}
+
+    rejected = client.post("/login/recovery", data={**form, "password": "wrong-password"})
+    assert b"Recovery code invalid" in rejected.data
+    assert webui_security._load_recovery_hashes() == [webui_security._hash_code("FICT-REC0-VERY")]
+
+    accepted = client.post("/login/recovery", data={**form, "password": PASSWORD})
+    assert accepted.status_code == 302
+    assert webui_security._load_recovery_hashes() == []
