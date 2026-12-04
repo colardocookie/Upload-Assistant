@@ -2819,6 +2819,8 @@ async def _execute_upload_flows(
                         for t in selected_usenet_trackers:
                             status_map.setdefault(t, {})["status_message"] = "data error: Usenet upload failed, NZB missing"
                             status_map[t]["upload"] = False
+                            # A failed result, not a skip, so the results and failure alerts report it
+                            status_map[t]["upload_success"] = False
                 except Exception as e:
                     logger.info(f"[bold red]Error in Usenet upload pipeline: {e}[/bold red]")
                     import traceback
@@ -3441,8 +3443,8 @@ async def do_the_thing(base_dir: str) -> None:
                         tracker_status = tracker_status_map.get(tracker, {})
                         if tracker_status.get("upload") is not True:
                             logger.debug(f"[yellow]{tracker} was previously marked to skip upload. Skipping double dupe check.[/yellow]")
+                            # Its status stays, so the results and duplicate alerts still report it
                             trackers_list.remove(tracker)
-                            tracker_status_map.pop(tracker, None)
                             continue
 
                     if trackers_list:
