@@ -31,6 +31,16 @@ type MultipartFiles = list[tuple[str, FilePart]]
 # Upper bound on per-torrent detail requests made by one duplicate search.
 MAX_TORRENT_DETAIL_REQUESTS = 10
 
+# Statuses meaning a tracker has no pending-queue endpoint.
+UNSUPPORTED_PENDING_STATUSES = frozenset({404, 405, 501})
+# (tracker, pending URL) pairs that answered with an unsupported status this session.
+_unsupported_pending_endpoints: set[tuple[str, str]] = set()
+
+
+def clear_unsupported_pending_cache() -> None:
+    """Forget pending endpoints marked unsupported this session (for tests)."""
+    _unsupported_pending_endpoints.clear()
+
 
 class UNIT3D:
     auth_type = "unit3d_api"
@@ -154,19 +164,47 @@ class UNIT3D:
 
         wants_details = self._wants_torrent_details(meta)
         missing_key = "bd_info" if meta.is_disc else "media_info"
-        urls_to_check = await self.get_search_urls(meta, request_params)
+        urls_to_check = [entry for entry in await self.get_search_urls(meta, request_params) if not (entry[2] and (self.tracker, entry[0]) in _unsupported_pending_endpoints)]
 
         missing_details: list[dict[str, Any]] = []
         disc_type_ids: list[set[str]] = []
         title_releases: list[dict[str, Any]] = []
         async with stateless_async_client(timeout=10.0, follow_redirects=True) as client:
+            # A mocked client may not accept the per-request timeout keyword.
+            request_timeout: dict[str, float] = {} if is_mocked_async_client() else {"timeout": 10.0}
             for url, params, check_pending in urls_to_check:
                 logger.debug(f"{self.tracker}: Searching URL: {url} with params: {params} (pending={check_pending})")
-                if is_mocked_async_client():
-                    response = await client.get(url=url, headers=headers, params=params)
+            responses: list[httpx.Response | BaseException]
+            if len(urls_to_check) == 1:
+                url, params, _ = urls_to_check[0]
+                responses = [await client.get(url=url, headers=headers, params=params, **request_timeout)]
+            else:
+                # Fetch every queue at once; results are still processed in urls_to_check order.
+                responses = await asyncio.gather(
+                    *(client.get(url=url, headers=headers, params=params, **request_timeout) for url, params, _ in urls_to_check),
+                    return_exceptions=True,
+                )
+
+            for (url, params, check_pending), outcome in zip(urls_to_check, responses, strict=True):
+                if isinstance(outcome, BaseException):
+                    # The pending queue is supplementary; its failure must not discard search results.
+                    if check_pending and isinstance(outcome, Exception):
+                        logger.warning(f"{self.tracker}: Pending queue search failed: {outcome!r}")
+                        continue
+                    raise outcome
+                response = outcome
+                if check_pending and response.status_code in UNSUPPORTED_PENDING_STATUSES:
+                    _unsupported_pending_endpoints.add((self.tracker, url))
+                    logger.debug(f"{self.tracker}: Pending queue unsupported (HTTP {response.status_code}); skipping it this session")
+                    continue
+                if check_pending:
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        logger.warning(f"{self.tracker}: Pending queue search failed: {exc!r}")
+                        continue
                 else:
-                    response = await client.get(url=url, headers=headers, params=params, timeout=10.0)
-                response.raise_for_status()
+                    response.raise_for_status()
 
                 if response.status_code == 200:
                     data = response.json()
