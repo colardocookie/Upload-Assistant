@@ -189,6 +189,7 @@ class UNIT3D:
                         continue
                     raise outcome
                 response = outcome
+                logger.debug(f"{self.tracker}: Search returned HTTP {response.status_code} for {len(params)} filters (pending={check_pending})")
                 if check_pending and response.status_code in UNSUPPORTED_PENDING_STATUSES:
                     _unsupported_pending_endpoints.add((self.tracker, url))
                     logger.debug(f"{self.tracker}: Pending queue unsupported (HTTP {response.status_code}); skipping it this session")
