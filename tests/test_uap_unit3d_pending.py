@@ -192,3 +192,14 @@ def test_single_url_search_skips_gather(monkeypatch: pytest.MonkeyPatch) -> None
 
     assert client.calls == [tracker.search_url]  # noqa: S101
     assert [d["id"] for d in dupes] == ["1", "2"]  # noqa: S101
+
+
+def test_nullable_file_list_keeps_a_valid_pending_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = _tracker()
+    row = {**_pending_entry("9", "Fictional Voyage 2031 1080p WEB-DL"), "files": None}
+    _install(monkeypatch, FakeClient(_routes(tracker, (200, {"data": [row]}))))
+
+    dupes = asyncio.run(tracker.search_existing(_meta()))
+
+    assert [dupe["id"] for dupe in dupes] == ["1", "2", "9"]  # noqa: S101
+    assert dupes[-1]["files"] == []  # noqa: S101

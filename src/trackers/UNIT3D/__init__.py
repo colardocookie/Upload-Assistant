@@ -217,13 +217,16 @@ class UNIT3D:
                     self.observe_api_key_expiry(meta, response, data)
                     for each in data.get("data", []):
                         if check_pending:
-                            if not isinstance(each, dict) or not isinstance(each.get("files", []), list):
+                            if not isinstance(each, dict) or not each.get("name"):
                                 continue
+                            # Some queues omit the file listing or send null.
+                            if not isinstance(each.get("files", []), list):
+                                each = {**each, "files": []}
                             entry_tmdb = str(each.get("tmdb_id") or "")
                             meta_tmdb = str(meta.tmdb) if meta.tmdb is not None else ""
                             if entry_tmdb != meta_tmdb:
                                 continue
-                        torrent_id = each.get("id", None)
+                        torrent_id = each.get("id")
                         attributes = each if check_pending else each.get("attributes", {})
                         name = attributes.get("name", "")
                         size = attributes.get("size", 0)
