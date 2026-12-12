@@ -115,7 +115,6 @@ class _SearchIndex:
         self.created = created
         self.records: list[_DirRecord] = []
         self.stack: list[str] = [root]
-        self.pending: _Pending = {}
         self.entries = 0
         self.complete = False
         # Frozen indexes keep their records but store nothing further.
@@ -123,65 +122,55 @@ class _SearchIndex:
         self.dropped = False
         self.lock = threading.Lock()
 
-    def iter_records(self, may_prefetch: Callable[[], bool]) -> Generator[_DirRecord]:
+    def iter_records(self, may_prefetch: Callable[[], bool], pending: _Pending | None = None) -> Generator[_DirRecord]:
         """Yield every directory record of the root, scanning only on demand."""
         position = 0
-        # Listings refused by the memory cap stay with this request only.
-        overflow: _Pending = {}
-        finished = False
+        # Each iterator owns its speculative work. Closing a completed search
+        # never waits on another request doing filesystem I/O under the lock.
+        if pending is None:
+            pending = {}
         try:
             while True:
                 with self.lock:
                     if position < len(self.records):
                         record = self.records[position]
+                        if record.path in pending:
+                            _discard_pending({record.path: pending.pop(record.path)})
                         position += 1
                     elif self.complete:
-                        finished = True
                         return
                     elif self.frozen:
-                        # Take the shared prefetches along: a frozen or dropped
-                        # index never stores unaccounted listings again.
-                        overflow = {**self.pending, **overflow}
-                        self.pending = {}
                         stack = list(self.stack)
                         break
                     else:
-                        record = self._advance(may_prefetch, overflow)
+                        record = self._advance(may_prefetch, pending)
                         if record is None:
                             continue
                         position += 1
                 yield record
             # Past the memory cap: continue privately from the stored frontier.
             while stack:
-                record = _take_next_record(self.root, stack, overflow, may_prefetch)
+                record = _take_next_record(self.root, stack, pending, may_prefetch)
                 if record is not None:
                     yield record
-            finished = True
         finally:
-            _discard_pending(overflow)
-            if not finished:
-                # Stopped early: prefetched listings are not kept for later
-                # searches, since they are not counted against the memory cap.
-                with self.lock:
-                    shared, self.pending = self.pending, {}
-                _discard_pending(shared)
+            _discard_pending(pending)
 
-    def _advance(self, may_prefetch: Callable[[], bool], overflow: _Pending) -> _DirRecord | None:
+    def _advance(self, may_prefetch: Callable[[], bool], pending: _Pending) -> _DirRecord | None:
         """Scan the next frontier directory into the index (lock held)."""
         path = self.stack[-1]
-        stack = self.stack[:-1]
         if not _frontier_dir_is_safe(path, self.root):
             # Replaced by a link, hidden, or moved since it was queued: never
             # enter it, and rebuild the now-stale index on the next search.
-            _discard_pending({path: self.pending.pop(path, None)})
+            _discard_pending({path: pending.pop(path, None)})
             self.stack.pop()
             _drop_search_index(self)
             if not self.stack:
                 self.complete = True
             return None
-        if may_prefetch():
-            _prefetch(stack, self.pending, self.root)
-        record = _resolve_pending(self.pending.pop(path, None), path)
+        if may_prefetch() and _SEARCH_PREFETCH_DEPTH > 0:
+            _prefetch(self.stack[-_SEARCH_PREFETCH_DEPTH - 1 : -1], pending, self.root)
+        record = _resolve_pending(pending.pop(path, None), path)
         if record is None:
             # Errors are not cached: the next search starts from a fresh index.
             self.stack.pop()
@@ -194,7 +183,7 @@ class _SearchIndex:
             # Leave the frontier untouched for later replays, but hand this
             # listing to this request's private continuation, not the cache.
             self.frozen = True
-            overflow[path] = record
+            pending[path] = record
             return None
         self.stack.pop()
         _push_children(self.stack, record)
@@ -218,6 +207,11 @@ def _frontier_dir_is_safe(path: str, root: str) -> bool:
         if os.path.commonpath([os.path.normcase(path), norm_root]) != norm_root:
             return False
         folder = Path(path)
+        for parent in folder.parents:
+            if parent == Path(root):
+                break
+            if paths_mod._is_hidden_browse_entry(parent) or parent.is_symlink() or parent.is_junction():
+                return False
         info = folder.lstat()
         attributes = getattr(info, "st_file_attributes", 0)
         if stat.S_ISLNK(info.st_mode) or attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
@@ -263,10 +257,13 @@ def _scan_frontier_dir(path: str, root: str) -> _DirRecord | None:
 
 def _prefetch(stack: list[str], pending: _Pending, root: str) -> None:
     """List the next few frontier folders concurrently (bounded)."""
-    if _SEARCH_PREFETCH_DEPTH <= 0 or len(pending) >= _SEARCH_PREFETCH_DEPTH * 2:
+    limit = min(_SEARCH_PREFETCH_DEPTH * 2, max(0, paths_mod._BROWSE_SEARCH_FOLDER_SCAN_DIRS - 1))
+    if len(pending) >= limit:
         return
     executor = _get_search_executor()
     for path in reversed(stack[-_SEARCH_PREFETCH_DEPTH:]):
+        if len(pending) >= limit:
+            break
         if path not in pending:
             pending[path] = executor.submit(_scan_frontier_dir, path, root)
 
@@ -278,7 +275,8 @@ def _resolve_pending(value: Future[_DirRecord | None] | _DirRecord | None, path:
         # A queued (or cache-cleared) prefetch is listed here instead of waiting.
         if value.cancel() or value.cancelled():
             return _scan_search_dir(path)
-        return value.result()
+        # A worker may have declined a folder that is now visible again.
+        return value.result() or _scan_search_dir(path)
     return value
 
 
@@ -309,7 +307,6 @@ def _forget_index_locked(index: _SearchIndex) -> None:
     _search_index_entries -= index.entries
     if _search_indexes.get(index.root) is index:
         del _search_indexes[index.root]
-    _discard_pending(index.pending)
 
 
 def _drop_search_index(index: _SearchIndex) -> None:
@@ -653,9 +650,10 @@ def browse_search():
             # Records are keyed by the resolved root and reused only while its
             # own listing is unchanged; matches below are always re-validated.
             index = _get_search_index(root_abs, root_stat.st_mtime_ns)
+            pending: _Pending = {}
             records: Generator[_DirRecord] | None = None
             try:
-                records = index.iter_records(results_open)
+                records = index.iter_records(results_open, pending)
                 for record in records:
                     dirpath = record.path
                     if len(items) + len(files) >= max_results:
@@ -665,83 +663,49 @@ def browse_search():
                     # and Windows junctions are never descended, so every walked
                     # folder lives under the root. Linked folders still match
                     # below, as the tree lists them.
-                    for dirname, _descend in record.dirs:
-                        if name_matches(dirname):
-                            full_path = Path(dirpath) / dirname
+                    for was_dir, names in ((True, (name for name, _ in record.dirs)), (False, record.files)):
+                        for name in names:
+                            if not was_dir and len(files) >= max_results:
+                                break
+                            if not name_matches(name):
+                                continue
+                            full_path = Path(dirpath) / name
+                            if str(full_path) in seen or paths_mod._is_hidden_browse_entry(full_path):
+                                continue
                             try:
                                 paths_mod._assert_safe_resolved_path(full_path)
-                            except ValueError:
+                                info = full_path.stat()
+                            except OSError, ValueError:
                                 continue
-                            try:
-                                stat_res = Path(full_path).stat()
-                                mtime = stat_res.st_mtime
-                                size = 0
-                            except Exception:
-                                if not os.path.lexists(full_path):
-                                    # Removed since it was listed (e.g. cached).
-                                    continue
-                                mtime = 0.0
-                                size = 0
-                            if str(full_path) in seen:
+                            # A nested change may leave the root's mtime intact.
+                            # Use the live type and rebuild stale traversal data.
+                            is_dir = stat.S_ISDIR(info.st_mode)
+                            if is_dir != was_dir:
+                                _drop_search_index(index)
+                            if not is_dir and (len(files) >= max_results or (file_filter == "desc" and full_path.suffix.lower() not in SUPPORTED_DESC_EXTS)):
                                 continue
                             seen.add(str(full_path))
-                            items.append(
+                            target = items if is_dir else files
+                            target.append(
                                 {
-                                    "name": dirname,
+                                    "name": name,
                                     "path": str(full_path),
-                                    "type": "folder",
-                                    "children": [],
-                                    "mtime": mtime,
-                                    "size": size,
+                                    "type": "folder" if is_dir else "file",
+                                    "children": [] if is_dir else None,
+                                    "mtime": info.st_mtime,
+                                    "size": 0 if is_dir else info.st_size,
                                 }
                             )
                             if len(items) >= max_results:
                                 break
-
+                        if len(items) >= max_results:
+                            break
                     if len(items) >= max_results:
                         break
-
-                    # Keep only bounded provisional files; later folders take
-                    # their places before the response is truncated.
-                    for filename in record.files:
-                        if len(files) >= max_results:
-                            break
-                        if not name_matches(filename):
-                            continue
-                        if paths_mod._is_hidden_browse_entry(Path(dirpath) / filename):
-                            continue
-                        if file_filter == "desc":
-                            ext = Path(filename.lower()).suffix
-                            if ext not in SUPPORTED_DESC_EXTS:
-                                continue
-                        full_path = Path(dirpath) / filename
-                        try:
-                            paths_mod._assert_safe_resolved_path(full_path)
-                        except ValueError:
-                            continue
-                        try:
-                            stat_res = Path(full_path).stat()
-                            mtime = stat_res.st_mtime
-                            size = stat_res.st_size
-                        except Exception:
-                            mtime = 0.0
-                            size = 0
-                        if str(full_path) in seen:
-                            continue
-                        seen.add(str(full_path))
-                        files.append(
-                            {
-                                "name": filename,
-                                "path": str(full_path),
-                                "type": "file",
-                                "children": None,
-                                "mtime": mtime,
-                                "size": size,
-                            }
-                        )
+                    # Reserve budget for outstanding speculative listings.
                     # Records are listed before they are yielded; stop here rather
                     # than asking for the first over-budget directory.
-                    if len(items) + len(files) >= max_results and dirs_after_full >= paths_mod._BROWSE_SEARCH_FOLDER_SCAN_DIRS:
+                    if len(items) + len(files) >= max_results and dirs_after_full + len(pending) >= paths_mod._BROWSE_SEARCH_FOLDER_SCAN_DIRS:
                         budget_spent = True
                         break
             except PermissionError:
@@ -750,7 +714,7 @@ def browse_search():
                 console.print(f"Error searching in {root}: {e}", markup=False)
                 continue
             finally:
-                # Release this request's overflow and unused prefetches now.
+                # Release this request's unused prefetches now.
                 if records is not None:
                     records.close()
 

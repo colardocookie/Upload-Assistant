@@ -360,7 +360,8 @@ def _queue_nested_frontier(media):
     (media / "Lib" / "Sub" / "movie inside.mkv").touch()
     root = str(media.resolve())
     index = browse_routes._get_search_index(root, os.stat(root).st_mtime_ns)
-    records = index.iter_records(lambda: True)
+    pending = {}
+    records = index.iter_records(lambda: True, pending)
     for record in records:
         if Path(record.path).name == "Lib":
             break
@@ -368,11 +369,11 @@ def _queue_nested_frontier(media):
     assert sub in index.stack
     # Stopping early never keeps prefetched listings in the shared cache.
     records.close()
-    assert index.pending == {}
+    assert pending == {}
     return index, root
 
 
-def _replace_and_search(browser, media, outside, make_link):
+def _replace_and_search(browser, media, outside, scans, make_link):
     index, root = _queue_nested_frontier(media)
     root_mtime = os.stat(root).st_mtime_ns
     shutil.rmtree(media / "Lib" / "Sub")
@@ -383,9 +384,11 @@ def _replace_and_search(browser, media, outside, make_link):
     # Only the parent's mtime changed, so the partial index is still reused.
     assert os.stat(root).st_mtime_ns == root_mtime
     assert browse_routes._search_indexes.get(root) is index
+    scans.clear()
     try:
         for _ in range(2):  # stale frontier, then a rebuilt index
             paths = [item["path"] for item in search(browser, "movie")["items"]]
+            assert media / "Lib" / "Sub" not in scans
             assert not any(Path(p).is_relative_to(media / "Lib" / "Sub") for p in paths), paths
     finally:
         link = media / "Lib" / "Sub"
@@ -401,29 +404,30 @@ def outside(tmp_path):
     return folder
 
 
-def test_queued_folder_replaced_by_symlink_is_not_entered(browser, media, outside, monkeypatch):
+def test_queued_folder_replaced_by_symlink_is_not_entered(browser, media, outside, monkeypatch, scans):
     # The link target is even another configured root.
     monkeypatch.setattr(webui_paths, "_get_browse_roots", lambda: [str(media), str(outside)])
-    _replace_and_search(browser, media, outside, lambda link, target: link.symlink_to(target, target_is_directory=True))
+    _replace_and_search(browser, media, outside, scans, lambda link, target: link.symlink_to(target, target_is_directory=True))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Real Windows junction creation")
-def test_queued_folder_replaced_by_junction_is_not_entered(browser, media, outside, monkeypatch):
+def test_queued_folder_replaced_by_junction_is_not_entered(browser, media, outside, monkeypatch, scans):
     monkeypatch.setattr(webui_paths, "_get_browse_roots", lambda: [str(media), str(outside)])
 
     def junction(link, target):
         subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)  # noqa: S603,S607
 
-    _replace_and_search(browser, media, outside, junction)
+    _replace_and_search(browser, media, outside, scans, junction)
 
 
-def test_queued_folder_that_became_hidden_is_not_entered(browser, media, monkeypatch):
+def test_queued_folder_that_became_hidden_is_not_entered(browser, media, monkeypatch, scans):
     index, root = _queue_nested_frontier(media)
     sub = Path(root) / "Lib" / "Sub"
     original = webui_paths._is_hidden_browse_entry
     monkeypatch.setattr(webui_paths, "_is_hidden_browse_entry", lambda entry: Path(entry) == sub or original(entry))
     assert browse_routes._search_indexes.get(root) is index
     assert names(search(browser, "movie")) == []
+    assert sub not in scans
 
 
 def _hide(path, monkeypatch):
@@ -476,6 +480,7 @@ def test_prefetch_never_lists_unsafe_queued_sibling(media, outside, monkeypatch,
         assert all(Path(path) != unsafe and not Path(path).is_relative_to(outside) for path in listed), listed
         # The foreground loop still refuses B.
         assert browse_routes._take_next_record(str(root), [str(unsafe)], pending, lambda: False) is None
+        assert str(unsafe) not in scanned_dirs
     finally:
         if unsafe.is_symlink():
             unsafe.unlink()
@@ -496,4 +501,34 @@ def test_overflow_listings_stay_request_local(browser, media, monkeypatch):
         index = browse_routes._search_indexes[str(media.resolve())]
         assert index.frozen
         assert index.records == []
-        assert index.pending == {}
+        assert not hasattr(index, "pending")
+
+
+def test_hidden_ancestor_stops_listing(media, monkeypatch, scans):
+    root = media.resolve()
+    child = root / "Lib" / "Season" / "Extras"
+    child.mkdir(parents=True)
+    _hide(child.parent, monkeypatch)
+    assert browse_routes._scan_frontier_dir(str(child), str(root)) is None
+    assert child not in scans
+
+
+def test_retry_visible_folder_after_prefetch_refusal(media):
+    pending = browse_routes.Future()
+    pending.set_result(None)
+    assert browse_routes._resolve_pending(pending, str(media)) is not None
+
+
+def test_replay_updates_changed_types(browser, media):
+    folder = media / "Lib"
+    folder.mkdir()
+    entry = folder / "movie"
+    entry.mkdir()
+    assert search(browser, "movie")["items"][0]["type"] == "folder"
+    entry.rmdir()
+    entry.touch()
+    assert search(browser, "movie")["items"][0]["type"] == "file"
+    assert search(browser, "movie")["items"][0]["type"] == "file"
+    entry.unlink()
+    entry.mkdir()
+    assert search(browser, "movie")["items"][0]["type"] == "folder"
