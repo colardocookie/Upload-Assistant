@@ -186,6 +186,7 @@ async def test_check_libplacebo_compatibility_zscale_fallback_and_disc_skip(tmp_
     assert res2 == (False, True)
     # 2 commands on cold call (libplacebo fail + zscale pass), 0 on warm call
     assert len(commands) == 2
+    assert "-an" in commands[-1][0]
     assert all("-f" in cmd and cmd[cmd.index("-f") + 1] == "null" and out == "-" for cmd, out in commands)
 
 
@@ -200,7 +201,7 @@ async def test_check_libplacebo_compatibility_bad_input_does_not_poison_later_vi
     async def fake_run_ffmpeg(command: Any) -> tuple[int, bytes, bytes]:
         cmd = takescreens.compile_ffmpeg_command(command)
         commands.append(cmd)
-        if any("bad.mkv" in arg for arg in cmd):
+        if any("bad.mkv" in arg for arg in cmd) and "5.0" in cmd:
             return 1, b"", b"Invalid data found when processing input"
         return 0, b"", b""
 
@@ -212,11 +213,11 @@ async def test_check_libplacebo_compatibility_bad_input_does_not_poison_later_vi
     assert await takescreens.check_libplacebo_compatibility(1.0, 1.0, 1920, 1080, bad, "5.0", str(tmp_path / "b.png"), "quiet", meta) == (False, False)
     assert len(commands) == 2
 
-    # The bad input's failure is reused only for that same input
-    assert await takescreens.check_libplacebo_compatibility(1.0, 1.0, 1920, 1080, bad, "9.0", str(tmp_path / "b.png"), "quiet", meta) == (False, False)
-    assert len(commands) == 2
+    # A different seek in the same video can still succeed.
+    assert await takescreens.check_libplacebo_compatibility(1.0, 1.0, 1920, 1080, bad, "9.0", str(tmp_path / "b.png"), "quiet", meta) == (True, True)
+    assert len(commands) == 3
 
-    # A good video is probed afresh and keeps libplacebo tonemapping
+    # The successful probe is shared across inputs.
     assert await takescreens.check_libplacebo_compatibility(1.0, 1.0, 1920, 1080, good, "5.0", str(tmp_path / "g.png"), "quiet", meta) == (True, True)
     assert len(commands) == 3
 

@@ -244,7 +244,7 @@ async def _render_xxx_contact_sheet_grid(
         tile_tasks = [asyncio.create_task(_render_tile(index, start_time, tiles[index])) for index, start_time in enumerate(start_times)]
         try:
             await asyncio.gather(*tile_tasks)
-        except Exception:
+        except Exception, asyncio.CancelledError:
             for task in tile_tasks:
                 if not task.done():
                     task.cancel()
@@ -3167,7 +3167,7 @@ async def get_frame_info(path: str, ss_time: str | float, meta: Meta, dvd_title:
 _libplacebo_compatibility_cache: dict[tuple[str, str, float], tuple[bool, bool]] = {}
 # Results where every probe failed may be caused by the input itself (corrupt
 # file, bad seek point), so they are only reused for that same input.
-_libplacebo_input_failure_cache: dict[tuple[str, str, float, str], tuple[bool, bool]] = {}
+_libplacebo_input_failure_cache: dict[tuple[str, str, float, str, str], tuple[bool, bool]] = {}
 
 
 def clear_libplacebo_compatibility_cache() -> None:
@@ -3184,7 +3184,7 @@ async def check_libplacebo_compatibility(
 
     ffmpeg_path = configured_binary("ffmpeg_path", {"DEFAULT": default_config}) or "ffmpeg"
     cache_key = (ffmpeg_path, algorithm, desat)
-    input_cache_key = (*cache_key, os.path.normcase(str(Path(path).absolute())))
+    input_cache_key = (*cache_key, os.path.normcase(str(Path(path).absolute())), ss_time)
     cached = _libplacebo_compatibility_cache.get(cache_key) or _libplacebo_input_failure_cache.get(input_cache_key)
     if cached is not None:
         return cached
@@ -3228,7 +3228,7 @@ async def check_libplacebo_compatibility(
         else:
             vf_chain = f"zscale=transfer=linear,tonemap=tonemap={algorithm}:desat={desat},zscale=transfer=bt709,format=rgb24"
             info_cmd: Any = (
-                cast(Any, ffmpeg).input(path, ss=ss_time).output("-", format="null", vframes=1, vf=vf_chain, pix_fmt="rgb24").global_args("-y", "-loglevel", "quiet")
+                cast(Any, ffmpeg).input(path, ss=ss_time).output("-", format="null", an=None, vframes=1, vf=vf_chain, pix_fmt="rgb24").global_args("-y", "-loglevel", "quiet")
             )
 
         if loglevel == "verbose" or (meta and meta.debug):
@@ -3254,6 +3254,8 @@ async def check_libplacebo_compatibility(
         return result
     result = (False, False)
     # Not cached globally: a bad input must not disable tonemapping for later videos.
+    # Keep only the most recent failed seek for immediate retries.
+    _libplacebo_input_failure_cache.clear()
     _libplacebo_input_failure_cache[input_cache_key] = result
     return result
 
