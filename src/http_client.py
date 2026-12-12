@@ -46,7 +46,7 @@ def _no_storage_cookie_jar() -> http.cookiejar.CookieJar:
     return http.cookiejar.CookieJar(policy=_NoStorageCookiePolicy())
 
 
-type _ClientKey = tuple[type[httpx.AsyncClient], bool, bool, bool]
+type _ClientKey = tuple[type[httpx.AsyncClient], bool, bool, bool, tuple[float | None, ...]]
 
 _LOOP_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ClientKey, httpx.AsyncClient]] = WeakKeyDictionary()
 
@@ -59,6 +59,7 @@ def is_mocked_async_client() -> bool:
 
 def get_shared_async_client(
     *,
+    timeout: float | httpx.Timeout | None = None,
     follow_redirects: bool = False,
     trust_env: bool = True,
     verify: bool = True,
@@ -66,11 +67,13 @@ def get_shared_async_client(
     """Return a pooled stateless ``httpx.AsyncClient`` bound to the running event loop.
 
     Clients are keyed by the running event loop (via ``WeakKeyDictionary``) and
-    ``(client_cls, follow_redirects, trust_env, verify)``, and recreated if closed,
+    ``(client_cls, follow_redirects, trust_env, verify, timeout)``, and recreated if closed,
     so multiple ``asyncio.run()`` calls never hit ``Event loop is closed`` errors.
     """
     if is_mocked_async_client():
         kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if follow_redirects:
             kwargs["follow_redirects"] = follow_redirects
         if not trust_env:
@@ -81,12 +84,14 @@ def get_shared_async_client(
 
     loop = asyncio.get_running_loop()
     client_cls = httpx.AsyncClient
-    key: _ClientKey = (client_cls, follow_redirects, trust_env, verify)
+    limits = httpx.Timeout(timeout if timeout is not None else 5.0)
+    key: _ClientKey = (client_cls, follow_redirects, trust_env, verify, (limits.connect, limits.read, limits.write, limits.pool))
     loop_cache = _LOOP_CLIENTS.setdefault(loop, {})
     client = loop_cache.get(key)
     if client is None or client.is_closed:
         client = client_cls(
             limits=DEFAULT_LIMITS,
+            timeout=limits,
             cookies=_no_storage_cookie_jar(),
             follow_redirects=follow_redirects,
             trust_env=trust_env,
@@ -120,6 +125,7 @@ async def stateless_async_client(
         return
 
     yield get_shared_async_client(
+        timeout=timeout,
         follow_redirects=follow_redirects,
         trust_env=trust_env,
         verify=verify,

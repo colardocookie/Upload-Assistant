@@ -160,10 +160,7 @@ class UNIT3D:
         async with stateless_async_client(timeout=10.0, follow_redirects=True) as client:
             for url, params, check_pending in urls_to_check:
                 logger.debug(f"{self.tracker}: Searching URL: {url} with params: {params} (pending={check_pending})")
-                if is_mocked_async_client():
-                    response = await client.get(url=url, headers=headers, params=params)
-                else:
-                    response = await client.get(url=url, headers=headers, params=params, timeout=10.0)
+                response = await client.get(url=url, headers=headers, params=params)
                 response.raise_for_status()
 
                 if response.status_code == 200:

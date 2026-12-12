@@ -29,6 +29,11 @@ def test_shared_client_reuses_within_loop_and_isolates_options() -> None:
             c_no_env = http_client.get_shared_async_client(trust_env=False)
             c_no_verify = http_client.get_shared_async_client(verify=False)
 
+            async with http_client.stateless_async_client(timeout=10.0) as slow:
+                assert slow.timeout.read == 10.0
+                assert slow is not c1
+                assert slow is http_client.get_shared_async_client(timeout=httpx.Timeout(10.0))
+            assert c1.timeout.read == 5.0
             assert c1 is c2
             assert c1 is not c_redir
             assert c1 is not c_no_env

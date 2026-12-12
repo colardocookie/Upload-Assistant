@@ -743,10 +743,7 @@ class Common:
                     logger.info(f"Searching for information on [bold cyan]{tracker.title()}[/bold cyan] ({public_torrent_url.rstrip('/')}/{id})")
                 else:
                     logger.info(f"Searching for information on [bold cyan]{tracker}[/bold cyan]")
-                if is_mocked_async_client():
-                    response = await client.get(url=url, params=params, headers=headers)
-                else:
-                    response = await client.get(url=url, params=params, headers=headers, timeout=5.0)
+                response = await client.get(url=url, params=params, headers=headers)
                 json_response = response.json()
                 observe_tracker_response(self.config, meta, tracker, response, json_response)
         except (httpx.RequestError, httpx.TimeoutException) as e:
