@@ -217,3 +217,17 @@ def test_metadata_cache_get_or_fetch_deduplicates_concurrent_fetches(tmp_path):
         assert await cache.get_or_fetch("tmdb", "movie", "err", fetcher) == {"fetched": 2, "items": [1]}
 
     asyncio.run(run())
+
+
+def test_concurrent_fetches_never_await_a_foreign_loop(tmp_path):
+    cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache"}})
+
+    async def other_fetch():
+        return {"loop": "other"}
+
+    async def first_fetch():
+        other = await asyncio.to_thread(asyncio.run, cache.get_or_fetch("tmdb", "movie", "same", other_fetch))
+        assert other == {"loop": "other"}
+        return {"loop": "first"}
+
+    assert asyncio.run(cache.get_or_fetch("tmdb", "movie", "same", first_fetch)) == {"loop": "first"}

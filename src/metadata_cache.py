@@ -19,8 +19,10 @@ from typing import Any, TypeIs
 from src.stats import record_event_async
 
 _VERSION = 1
-_LOCKS: dict[Path, asyncio.Lock] = {}
-_INFLIGHT: dict[tuple[str, str, str, str], asyncio.Future[Any]] = {}
+# Disk operations for a path share a worker-thread lock across event loops.
+# Fixed stripes bound the lock count even for long-lived processes.
+_DISK_LOCKS = tuple(threading.Lock() for _ in range(64))
+_INFLIGHT: dict[tuple[asyncio.AbstractEventLoop, tuple[str, str, str, str]], asyncio.Future[Any]] = {}
 _MISSING = object()
 _RUN_DISABLED = False
 _L1_MAX_ENTRIES = 512
@@ -242,29 +244,35 @@ class MetadataCache:
             serialized = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
         except TypeError, ValueError:
             return
-        lock = _LOCKS.setdefault(path, asyncio.Lock())
-        async with lock:
-            try:
-                mtime_ns, size = await asyncio.to_thread(_write_disk_entry, path, serialized)
+
+        def write() -> None:
+            with _DISK_LOCKS[hash(path) % len(_DISK_LOCKS)]:
+                mtime_ns, size = _write_disk_entry(path, serialized)
                 _l1_put(l1_key, (expires_at, mtime_ns, size, _clone_value(value)))
-                await record_event_async(
-                    "cache",
-                    service=provider,
-                    operation=resource,
-                    outcome="write",
-                    bytes_count=len(serialized.encode("utf-8")),
-                )
-            except OSError:
-                return
+
+        try:
+            await asyncio.to_thread(write)
+            await record_event_async(
+                "cache",
+                service=provider,
+                operation=resource,
+                outcome="write",
+                bytes_count=len(serialized.encode("utf-8")),
+            )
+        except OSError:
+            return
 
     async def delete(self, provider: str, resource: str, key: str) -> bool:
         """Remove one cache entry from both the process-local L1 cache and disk."""
         l1_key = self._l1_key(provider, resource, key)
         path = self._path(provider, resource, key)
-        _l1_delete(l1_key)
-        lock = _LOCKS.setdefault(path, asyncio.Lock())
-        async with lock:
-            return await asyncio.to_thread(_unlink_disk_entry, path)
+
+        def remove() -> bool:
+            with _DISK_LOCKS[hash(path) % len(_DISK_LOCKS)]:
+                _l1_delete(l1_key)
+                return _unlink_disk_entry(path)
+
+        return await asyncio.to_thread(remove)
 
     async def clear(self) -> None:
         """Clear all L1 entries and cached JSON files belonging to this cache root."""
@@ -291,14 +299,15 @@ class MetadataCache:
             return cached
 
         l1_key = self._l1_key(provider, resource, key)
-        inflight = _INFLIGHT.get(l1_key)
+        loop = asyncio.get_running_loop()
+        flight_key = (loop, l1_key)
+        inflight = _INFLIGHT.get(flight_key)
         if inflight is not None:
             result = await asyncio.shield(inflight)
             return _clone_value(result)
 
-        loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
-        _INFLIGHT[l1_key] = future
+        _INFLIGHT[flight_key] = future
         try:
             result = await fetcher()
             if result is not None or cache_negative:
@@ -313,8 +322,8 @@ class MetadataCache:
                 future.exception()
             raise
         finally:
-            if _INFLIGHT.get(l1_key) is future:
-                _INFLIGHT.pop(l1_key, None)
+            if _INFLIGHT.get(flight_key) is future:
+                _INFLIGHT.pop(flight_key, None)
 
 
 def cache_for(base_dir: str | Path, config: dict[str, Any] | None = None) -> MetadataCache:
