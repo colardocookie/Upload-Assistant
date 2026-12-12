@@ -118,8 +118,11 @@ def test_search_and_pending_fetch_concurrently_and_keep_order(monkeypatch: pytes
     [
         httpx.ConnectTimeout("timed out"),
         (500, {"message": "error"}),
+        (200, {"data": None}),
+        (200, {"data": [None, {"tmdb_id": TMDB_ID, "files": None}]}),
+        (200, "not a queue"),
     ],
-    ids=["exception", "http-500"],
+    ids=["exception", "http-500", "missing-list", "bad-rows", "bad-shape"],
 )
 def test_pending_failure_keeps_search_results(monkeypatch: pytest.MonkeyPatch, pending: Any) -> None:
     tracker = _tracker()

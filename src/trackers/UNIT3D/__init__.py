@@ -161,7 +161,8 @@ class UNIT3D:
         request_params: ParamsList
         request_params = params_list if params_list is not None else list(params_dict.items())
 
-        urls_to_check = [entry for entry in await self.get_search_urls(meta, request_params) if not (entry[2] and (self.tracker, entry[0]) in _unsupported_pending_endpoints)]
+        urls_to_check = await self.get_search_urls(meta, request_params)
+        urls_to_check = [entry for entry in urls_to_check if not (entry[2] and (self.tracker, entry[0]) in _unsupported_pending_endpoints)]
 
         missing_details: list[dict[str, Any]] = []
         disc_type_ids: list[set[str]] = []
@@ -180,7 +181,7 @@ class UNIT3D:
                     return_exceptions=True,
                 )
 
-            for (url, _params, check_pending), outcome in zip(urls_to_check, responses, strict=True):
+            for (url, params, check_pending), outcome in zip(urls_to_check, responses, strict=True):
                 if isinstance(outcome, BaseException):
                     # The pending queue is supplementary; its failure must not discard search results.
                     if check_pending and isinstance(outcome, Exception):
@@ -202,10 +203,21 @@ class UNIT3D:
                     response.raise_for_status()
 
                 if response.status_code == 200:
-                    data = response.json()
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        if not check_pending:
+                            raise
+                        logger.warning(f"{self.tracker}: Ignoring invalid pending queue JSON")
+                        continue
+                    if check_pending and (not isinstance(data, dict) or not isinstance(data.get("data"), list)):
+                        logger.warning(f"{self.tracker}: Ignoring malformed pending queue")
+                        continue
                     self.observe_api_key_expiry(meta, response, data)
                     for each in data.get("data", []):
                         if check_pending:
+                            if not isinstance(each, dict) or not isinstance(each.get("files", []), list):
+                                continue
                             entry_tmdb = str(each.get("tmdb_id") or "")
                             meta_tmdb = str(meta.tmdb) if meta.tmdb is not None else ""
                             if entry_tmdb != meta_tmdb:
