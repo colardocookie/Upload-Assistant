@@ -49,8 +49,10 @@ def scans(monkeypatch):
     original = os.scandir
 
     def record(path):
-        with lock:
-            visited.append(Path(path))
+        # POSIX shutil.rmtree uses scandir with an open directory descriptor.
+        if not isinstance(path, int):
+            with lock:
+                visited.append(Path(path))
         return original(path)
 
     monkeypatch.setattr(os, "scandir", record)
