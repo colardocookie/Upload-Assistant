@@ -206,10 +206,10 @@ def test_tvdb_concurrent_401_refresh_sends_single_login():
                 auth = self.headers.get("Authorization")
 
                 class _Resp:
-                    status_code = 401 if auth == "Bearer tok-old" else 200
+                    status_code = 200 if auth == "Bearer tok-fresh" else 401
 
                     def raise_for_status(self):
-                        return None
+                        assert self.status_code == 200
 
                     def json(self):
                         return {"data": {"ok": True}}
