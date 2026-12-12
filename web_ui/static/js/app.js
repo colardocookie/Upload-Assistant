@@ -7094,6 +7094,7 @@ function AudionutsUAGUI() {
           path: path,
           args: executionArgs,
           session_id: newSessionId,
+          display_paths: itemPaths,
           label,
           // The server starts it now, or schedules it if every slot is busy.
           schedule: schedulingEnabled,

@@ -292,7 +292,7 @@ def _session_summary(session_id: str, process_state: Mapping[str, object]) -> di
             "finished_at": process_state.get("finished_at"),
             "last_seq": cast(int, process_state["next_seq"]) - 1,
             # The release paths it runs, so a reloaded WebUI can match its tab to them.
-            "paths": list(cast(list[str], process_state.get("item_paths") or [])),
+            "paths": list(cast(list[str], process_state.get("display_paths") or process_state.get("item_paths") or [])),
         }
 
 

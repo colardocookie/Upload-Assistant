@@ -452,3 +452,13 @@ def test_session_settings_are_reparsed_only_when_a_config_changes(monkeypatch) -
     first = webui_sessions._webui_session_settings()
     assert webui_sessions._webui_session_settings() == first
     assert len(calls) == 2  # user and example config, parsed once
+
+
+def test_display_paths_preserve_aliases_only_for_matching_items(tmp_path) -> None:
+    from web_ui.routes.sessions import _display_paths
+
+    canonical = [os.path.normcase(os.path.realpath(tmp_path / "release"))]
+    alias = str(tmp_path / "folder" / ".." / "release")
+    assert _display_paths([alias], canonical) == [alias]
+    assert _display_paths([str(tmp_path / "other")], canonical) == canonical
+    assert _display_paths([], canonical) == canonical
