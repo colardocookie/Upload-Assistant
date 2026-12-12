@@ -6,6 +6,7 @@ simulated environment state in marker files, so nothing is installed.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,10 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install-seedbox.sh"
-BASH = shutil.which("bash")
+# Windows' system bash.exe launches WSL and cannot use native temp paths.
+_GIT = shutil.which("git")
+_GIT_BASH = Path(_GIT).parent.parent / "bin" / "bash.exe" if _GIT and os.name == "nt" else None
+BASH = str(_GIT_BASH) if _GIT_BASH and _GIT_BASH.is_file() else shutil.which("bash")
 
 pytestmark = pytest.mark.skipif(BASH is None, reason="bash is not available")
 
@@ -55,10 +59,13 @@ def _function_source(name: str) -> str:
 def _run_migration(state: Path, workdir: Path) -> subprocess.CompletedProcess[str]:
     (state / "calls").write_text("", encoding="utf-8")
     script = "set -euo pipefail\n" + FAKE_PYTHON + _function_source("replace_full_pymupdf") + "replace_full_pymupdf\n"
+    search_path = os.environ.get("PATH", os.defpath)
+    if _GIT_BASH and BASH == str(_GIT_BASH):
+        search_path = os.pathsep.join([str(_GIT_BASH.parent.parent / "usr" / "bin"), search_path])
     return subprocess.run(
         [BASH, "-c", script],
         cwd=workdir,
-        env={"STATE": state.as_posix(), "PATH": str(Path(BASH).parent)},
+        env={"STATE": state.as_posix(), "PATH": search_path},
         capture_output=True,
         text=True,
         check=False,
