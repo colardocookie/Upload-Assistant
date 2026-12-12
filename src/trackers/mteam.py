@@ -37,7 +37,7 @@ class MTeam:
     allows_bloated_audio = True
     base_url = "https://kp.m-team.cc"
     api_base_url = "https://api.m-team.cc/api"
-    banned_groups = ("FGT",)
+    banned_groups = ("FGT", "52pt", "BlackTV", "taizi", "Xiaomi")
     requests_url = f"{api_base_url}/seek/search"
     tracker_urls = ("tracker.m-team.cc", "tra1.m-team.cc", "tracker.m-team.io", "tra1.m-team.io", "tra99.manfuz.co")
     supported_categories = ("TV", "MOVIE")
@@ -635,7 +635,7 @@ class MTeam:
 
         else:
             logger.info(f"{self.tracker}: [cyan]{self.tracker} Request Data:")
-            logger.info(Redaction.redact_private_info(data))
+            logger.info(Redaction.redact_private_info(data), extra={"markup": False})
             meta.tracker_status[self.tracker]["status_message"] = "Debug mode enabled, not uploading"
             await self.common.create_torrent_for_upload(meta, f"{self.tracker}" + "_DEBUG", f"{self.tracker}" + "_DEBUG", announce_url="https://fake.tracker")
             return True  # Debug mode - simulated success
