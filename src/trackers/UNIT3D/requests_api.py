@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import re
 import ssl
-from typing import Any, TypeIs, cast
+from typing import Any, TypeIs
 
 import httpx
 
@@ -122,7 +122,9 @@ def parse_request_items(tracker: str, data: object) -> list[JsonDict] | None:
     is_hawke = tracker.upper() == "HAWKEUNO"
     requests: list[JsonDict] = []
     for each in rows:
-        attributes = cast(JsonDict, each.get("attributes", each)) if is_hawke else each
+        attributes = each.get("attributes", each) if is_hawke else each
+        if not _is_str_dict(attributes):
+            continue
         requests.append(
             {
                 "id": each.get("id") if is_hawke else attributes.get("id"),

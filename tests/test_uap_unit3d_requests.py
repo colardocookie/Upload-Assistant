@@ -252,7 +252,9 @@ def _movie_meta(tmp_path: Path) -> Meta:
     return Meta(tmdb=31337, category="MOVIE", type="ENCODE", resolution="1080p", uuid="Fictional.Film.2031.1080p", path="/media/fictional", base_dir=str(tmp_path))
 
 
-def test_tracker_request_checks_trackers_concurrently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]) -> None:
+def test_tracker_request_checks_trackers_concurrently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]
+) -> None:
     async def slow(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.1)
         bounty = {"alpha": 750, "bravo": "15000.00", "charlie": 40}[request.url.host.split(".")[0]]
@@ -275,7 +277,9 @@ def test_tracker_request_checks_trackers_concurrently(monkeypatch: pytest.Monkey
     assert saved[0]["bounty"] == "15000.00"
 
 
-def test_tracker_request_records_highest_bounty_match(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]) -> None:
+def test_tracker_request_records_highest_bounty_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]
+) -> None:
     payload = {"data": [_row(1, "Fictional Film", 100), _row(2, "Fictional Film", "9000.00", votes=5), _row(3, "Fictional Film", 2500)]}
     calls(lambda _req: httpx.Response(200, json=payload))
 
@@ -296,7 +300,9 @@ def test_tracker_request_records_highest_bounty_match(monkeypatch: pytest.Monkey
             3,
             id="highest-bounty-exact-wins",
         ),
-        pytest.param([_row(1, "Fictional Film 2160p", 300, resolution_id=1), _row(2, "Fictional Film 2160p", 9000, resolution_id=1)], 2, id="highest-bounty-partial-without-exact"),
+        pytest.param(
+            [_row(1, "Fictional Film 2160p", 300, resolution_id=1), _row(2, "Fictional Film 2160p", 9000, resolution_id=1)], 2, id="highest-bounty-partial-without-exact"
+        ),
     ],
 )
 def test_tracker_request_prefers_exact_over_higher_bounty_partial(
@@ -308,6 +314,7 @@ def test_tracker_request_prefers_exact_over_higher_bounty_partial(
 
     saved = json.loads((tmp_path / "tmp" / "ALPHA_request_results.json").read_text(encoding="utf-8"))
     assert [entry["url"] for entry in saved] == [f"https://alpha.example.invalid/requests/{expected_id}"]
+
 
 def test_tracker_request_skips_unsupported_tracker_on_later_items(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]]) -> None:
     seen = calls(lambda req: httpx.Response(405) if req.url.host.startswith("charlie") else httpx.Response(200, json={"data": []}))
@@ -321,3 +328,10 @@ def test_tracker_request_skips_unsupported_tracker_on_later_items(monkeypatch: p
     hosts = [req.url.host.split(".")[0] for req in seen]
     assert hosts.count("charlie") == 1
     assert hosts.count("alpha") == hosts.count("bravo") == 4
+
+
+def test_malformed_hawke_attributes_do_not_discard_valid_requests() -> None:
+    rows = [{"id": "1", "attributes": None}, {"id": "2", "attributes": {"name": "Valid"}}]
+    parsed = requests_api.parse_request_items("HAWKEUNO", {"data": rows})
+    assert parsed is not None
+    assert [row["name"] for row in parsed] == ["Valid"]
