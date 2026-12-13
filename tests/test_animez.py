@@ -1,0 +1,192 @@
+# ruff: noqa: S101
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import bencodepy
+import pytest
+from PIL import Image
+
+from src import screenshot_manifest
+from src.torrent_manifest import TorrentManifest
+from src.trackers.animez import main, prepare, verify
+
+INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
+FINAL = {**INFO, b"source": b"fictional", b"entropy": b"unique"}
+RECORD: dict[str, Any] = {"anime_id": 42, "mal_id": 123, "title": "Example", "year": 2026, "format_name": "TV"}
+
+
+def write(path: Path, info: dict[bytes, Any], **extra: Any) -> Path:
+    path.write_bytes(bencodepy.encode({b"announce": b"https://tracker.animez.to/announce", b"info": info, **{k.encode(): v for k, v in extra.items()}}))
+    return path
+
+
+def test_verify_original_bytes(tmp_path: Path):
+    base = write(tmp_path / "base", INFO)
+    published = write(tmp_path / "final", FINAL)
+    before = published.read_bytes()
+    expected = hashlib.sha1(bencodepy.encode(FINAL), usedforsecurity=False).hexdigest()
+    assert verify(base, published, source="fictional", expected_hash=expected.upper()) == expected
+    assert published.read_bytes() == before
+    assert expected != verify(base, base)
+    with pytest.raises(ValueError, match="source"):
+        verify(base, published, source="wrong")
+    with pytest.raises(ValueError, match="hash"):
+        verify(base, published, expected_hash="a" * 40)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [(b"private", 0), (b"name", b"Other.mkv"), (b"length", 13), (b"pieces", b"y" * 20), (b"piece length", 32768), (b"source", b""), (b"meta version", 2), (b"unverified", 1)],
+)
+def test_torrent_mismatch(tmp_path: Path, key: bytes, value: Any):
+    with pytest.raises(ValueError):
+        verify(write(tmp_path / "base", INFO), write(tmp_path / "final", {**FINAL, key: value}))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"announce": b"https://animez.to.invalid/private"},
+        {"announce": b"https://animez.to@other.invalid/private"},
+        {"announce-list": [[b"https://other.invalid/private"]]},
+        {"url-list": b"https://other.invalid/private"},
+    ],
+)
+def test_unexpected_trackers(tmp_path: Path, extra: dict[str, Any]):
+    with pytest.raises(ValueError, match="announce") as error:
+        verify(write(tmp_path / "base", INFO), write(tmp_path / "final", FINAL, **extra))
+    assert "private" not in str(error.value)
+
+
+def test_multifile(tmp_path: Path):
+    info: dict[bytes, Any] = dict(FINAL)
+    del info[b"length"]
+    files = [{b"path": [name], b"length": 6} for name in (b"A.mkv", b"B.mkv")]
+    info[b"files"] = files
+    base = write(tmp_path / "base", info)
+    assert verify(base, base)
+    files.reverse()
+    with pytest.raises(ValueError, match="payload"):
+        verify(base, write(tmp_path / "final", info))
+    for name in (b"notes.nfo", b"..", b".pad", b"A.mkv", b"a/b.mkv"):
+        files[0][b"path"] = [name]
+        with pytest.raises(ValueError):
+            verify(base, write(tmp_path / "final", info))
+
+
+@pytest.mark.parametrize("raw", [b"denied", b"<html>login</html>", b"d4:infodee", b"d1:ai1e1:ai2ee"])
+def test_invalid_download(tmp_path: Path, raw: bytes):
+    published = tmp_path / "final"
+    published.write_bytes(raw)
+    with pytest.raises(ValueError, match="private v1"):
+        verify(write(tmp_path / "base", INFO), published)
+
+
+@pytest.fixture
+def job(tmp_path: Path) -> Path:
+    job = tmp_path / "tmp" / "sample"
+    screens = job / "screenshots"
+    screens.mkdir(parents=True)
+    write(job / "BASE.torrent", INFO)
+    (job / "meta.json").write_text(
+        json.dumps(
+            {
+                "mal_id": 123,
+                "category": "TV",
+                "episode": "E00",
+                "season": 2,
+                "resolution": "1080p",
+                "video_width": 32,
+                "video_height": 16,
+                "tag": "-Group",
+                "audio_languages": ["Japanese"],
+            }
+        )
+    )
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nAudio #1\n")
+    paths = []
+    for i in range(6):
+        path = screens / f"{i}.png"
+        Image.new("RGB", (32, 16), (i, 0, 0)).save(path)
+        paths.append(path)
+    screenshot_manifest.register(tmp_path, job.name, paths, "main")
+    return job
+
+
+def update(job: Path, **changes: Any):
+    path = job / "meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+
+def test_preview(job: Path):
+    preview = prepare(job, **RECORD)
+    assert preview["name"] == "Example - 00 (2026) [Group]"
+    assert len(preview["screenshots"]) == 6
+    assert preview["subtitles"] is None
+    update(job, episode="E100")
+    assert " - 100 " in prepare(job, **RECORD)["name"]
+    update(job, episode="", tv_pack=True)
+    assert prepare(job, episodes="01-12", **RECORD)["name"] == "Example (Season 02) - 01-12 (2026) [Group]"
+    update(job, category="MOVIE", tv_pack=False)
+    assert prepare(job, **{**RECORD, "format_name": "MOVIE"})["name"] == "Example (2026) [Group]"
+
+
+def test_manifest_preview(job: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = TorrentManifest(job.parent.parent, job.name)
+    entry = manifest.register(job / "BASE.torrent", "base", "test", make_default=True)
+    before = manifest.path.read_bytes()
+    assert prepare(job, **RECORD)["base"] == entry.file
+    monkeypatch.setattr(TorrentManifest, "_is_oversized", staticmethod(lambda _: True))
+    with pytest.raises(ValueError, match="manifest"):
+        prepare(job, **RECORD)
+    assert manifest.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("changes", [{"mal_id": 999}, {"episode": "E01-E03"}, {"tv_pack": True}, {"resolution": "1080i"}, {"audio_languages": []}, {"video_width": 31}])
+def test_inconsistent_job(job: Path, changes: dict[str, Any]):
+    update(job, **changes)
+    with pytest.raises(ValueError):
+        prepare(job, **RECORD)
+
+
+def test_missing_assets(job: Path):
+    report = job / "MEDIAINFO_CLEANPATH.txt"
+    report.write_text("General")
+    with pytest.raises(ValueError, match="MediaInfo"):
+        prepare(job, **RECORD)
+    report.write_text("General\nVideo\nAudio\n")
+    a, b, *_ = screenshot_manifest.files(job.parent.parent, job.name, "main")
+    b.write_bytes(a.read_bytes())
+    with pytest.raises(ValueError, match="distinct"):
+        prepare(job, **RECORD)
+
+
+def test_cli_preview(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    update(job, episode="E01-E06", tv_pack=True)
+    argv = ["animez", "prepare", str(job), "--anime-id", "42", "--mal-id", "123", "--title", "Example (2026) [Group]", "--year", "2026", "--format", "ONA"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["name"] == "Example (Season 02) - 01-06 (2026) [Group]"
+    assert result["base"] == "BASE.torrent"
+    monkeypatch.setattr(sys, "argv", [*argv, "--episodes", "01-08"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "conflicts" in capsys.readouterr().err
+
+
+def test_cli_verify(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    published = write(job / "final.torrent", FINAL)
+    argv = ["animez", "verify", str(job / "BASE.torrent"), str(published), "--source", "fictional"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    assert "Matching payload" in capsys.readouterr().out
+    write(published, FINAL, announce=b"https://example.invalid/sensitive-value")
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "sensitive-value" not in capsys.readouterr().err
