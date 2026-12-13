@@ -909,6 +909,12 @@ def _parse_example_metadata(source: str) -> tuple[dict[str, list[str]], dict[str
     return comment_map, subsection_map
 
 
+def configured_client_names() -> list[str]:
+    user = _load_config_from_file(context_mod.STATE_DIR / "data" / "config.py") or {}
+    example = _load_config_from_file(context_mod.CODE_DIR / "data" / "example_config.py") or {}
+    return _configured_torrent_client_names(user, example)
+
+
 def _configured_torrent_client_names(
     user_config: Mapping[str, Any],
     example_config: Mapping[str, Any],
@@ -950,6 +956,8 @@ def _apply_config_update(source: str, example_config: dict[str, Any], data: dict
 
     if not path:
         raise ValueError("Invalid path")
+    if path[0] == "TORRENT_ROUTING":
+        raise ValueError("Use the automatic routing editor")
     example_value = _get_nested_value(example_config, path)
 
     if example_value is None and len(path) >= 3 and path[0] == "TORRENT_CLIENTS":

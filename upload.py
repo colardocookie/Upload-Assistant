@@ -464,6 +464,8 @@ _config_loaded_once = False
 
 if Path(_config_path).exists():
     try:
+        from src.torrent_clients.injection import remember_config
+        remember_config(Path(_config_path))
         from data.config import config as _imported_config  # pyright: ignore[reportMissingImports,reportUnknownVariableType]
 
         config = cast(dict[str, Any], _imported_config)
@@ -2636,6 +2638,8 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             logger.warning("[yellow]Skipping randomized torrents: no base torrent is available and --nohash is set.")
     webui_events.stage("torrent", "done")
 
+    from src.torrent_clients.injection import prepare_routing
+    prepare_routing(config, meta)
     await write_meta_file(meta)
     _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
     return True

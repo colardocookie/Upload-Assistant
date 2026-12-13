@@ -497,3 +497,21 @@ def test_interrupted_retry_leaves_the_tracker_retryable(harness) -> None:
 
     assert tracker_retry.failed_trackers(state, 1) == {"FAKE"}
     assert _retry("interrupted", ["FAKE"]).status_code == 200
+
+
+@pytest.mark.parametrize("selection", ["qui:7", "My Qbit,qbit.movies,qui:7"])
+def test_retry_replace_client_still_requires_failed_tracker(harness, monkeypatch, selection):
+    monkeypatch.setattr("web_ui.config_store.configured_client_names", lambda: ["qbit.movies", "My Qbit"])
+    release, launches, finished_run = harness
+    finished_run("routing", "--client previous --debug", ("FAKE", "failed"), ("OTHER", "success"))
+    app = server.app.test_client()
+
+    def submit(name, client):
+        return app.post("/api/session_retry", json={"session_id": "routing", "trackers": [name], "client": client})
+
+    assert submit("OTHER", "qui:7").status_code == 400
+    assert submit("FAKE", "--debug").status_code == 400
+    assert submit("FAKE", "missing").status_code == 400
+    assert submit("FAKE", "qui:0").status_code == 400
+    assert submit("FAKE", selection).status_code == 200
+    assert launches[-1][0][3:] == [release, "--debug", "--client", selection, "--trackers", "FAKE", "--trackers-pass", "1"]
