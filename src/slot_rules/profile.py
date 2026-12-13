@@ -267,7 +267,7 @@ def repack_level(name: str) -> int:
     return int(match.group(1)) if match.group(1) else 1
 
 
-def _language_code(value: str | None) -> str | None:
+def language_code(value: str | None) -> str | None:
     if not value:
         return None
     text = str(value).strip()
@@ -283,7 +283,7 @@ def _language_code(value: str | None) -> str | None:
 
 
 def _languages(values: Iterable[Any]) -> frozenset[str]:
-    codes = {_language_code(str(value)) for value in values}
+    codes = {language_code(str(value)) for value in values}
     return frozenset(code for code in codes if code)
 
 
@@ -308,7 +308,7 @@ def parse_mediainfo_text(text: str) -> list[tuple[str, dict[str, str]]]:
     return sections
 
 
-def _bitrate_kbps(value: str | None) -> int | None:
+def bitrate_kbps(value: str | None) -> int | None:
     if not value:
         return None
     match = re.search(r"([\d\s.,]+)\s*(kb/s|mb/s|kbps|mbps)", value.lower())
@@ -363,7 +363,7 @@ def _traits_from_mediainfo_text(text: str | None) -> _MediaInfoTraits:
             traits.hdr = frozenset({PQ10})
         elif "hlg" in video.get("transfer characteristics", "").lower():
             traits.hdr = frozenset({HLG})
-        traits.video_bitrate_kbps = _bitrate_kbps(video.get("bit rate") or video.get("nominal bit rate"))
+        traits.video_bitrate_kbps = bitrate_kbps(video.get("bit rate") or video.get("nominal bit rate"))
         traits.codec = codec_from_text(f"{video.get('format', '')} {video.get('writing library', '')}")
         traits.hi10p = traits.codec == H264 and "10 bits" in video.get("bit depth", "")
     if audios:

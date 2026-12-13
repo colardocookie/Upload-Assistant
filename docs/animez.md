@@ -4,7 +4,7 @@ Run these commands from the Upload Assistant checkout with its Python environmen
 
 ## Prepare a manual review
 
-Select a record on AnimeZ yourself. Use its internal anime ID, associated MyAnimeList ID, title, year and format. Example with fictional IDs and a completed UA job under the state directory:
+Select a record on AnimeZ yourself. Supply the internal anime ID, associated MyAnimeList ID, **AniDB main title**, year and format. Keep any parenthesized year that belongs to the main title. Use the following example with fictional IDs and a completed UA job under the state directory.
 
 ```sh
 python -m src.trackers.animez prepare tmp/example --anime-id 42 --mal-id 123 --title "Example Show" --year 2026 --format TV --episodes 01-12
@@ -12,11 +12,27 @@ python -m src.trackers.animez prepare tmp/example --anime-id 42 --mal-id 123 --t
 
 For a single episode, omit `--episodes` if UA already knows the number. For a pack, use an inclusive range within one season or cour. For movies, use `--format MOVIE` without episode numbers. The MAL ID must match the job. The internal AnimeZ ID and release coverage still need human confirmation.
 
-The JSON preview lists a suggested name, UA technical fields, the base torrent and up to nine distinct captures from the job's main screenshot manifest. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. Check the full English MediaInfo report for completeness and personal paths before sharing. Only the section headings are checked automatically.
+| Scope | Preview behavior |
+| --- | --- |
+| Single | Add `--airing ongoing` for a running TV show. The preview rejects a TV single marked `--airing finished`. |
+| Batch | A season pack defaults to Batch. For a catch-up pack, include every available episode. Check that the range is complete and the files are consistent. |
+| Complete | Supply `--complete` only for an entire catalog entry. Movies default to Complete. Episode coverage stays in the preview but is omitted from the title. |
 
-The preview supports video files in private v1 torrents, progressive 480p through 2160p at the listed site resolutions, and six to nine PNG/JPEG screenshots at source dimensions under 20 MB each. Disc structures, printed media, standalone specials without episode numbers and mixed extras need separate review. The local 16 MiB torrent limit is a tool limit. The managed base torrent is a comparison reference and may contain a placeholder announce. **Do not upload or seed the UA base.**
+Use `--specials` only for pack specials sharing the same AniDB entry. Use `--extras` for eligible remux extras. Upload OVAs and ONAs separately. Never rename the original video files.
 
-Before manually submitting anything, confirm rights, current site rules, existing releases, airing status, sequence and batch completeness, original audio, subtitle handling, screenshot content, release group, title and technical selections. The preview does not certify site acceptance.
+The JSON preview includes a suggested title, collection label, technical fields, manual checks, the base torrent and up to nine distinct captures from the job's main screenshot manifest. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. The tool avoids guessing RAW from missing subtitle data. Check the full English MediaInfo report for completeness and personal paths before sharing.
+
+The preview supports MKV, MP4 and AVI video in private v1 torrents. OGG/OGM requires confirmation that no better version exists. It checks common progressive resolutions from 480p to 2160p and requires six to nine PNG/JPEG screenshots at source dimensions under 20 MB each. It checks recognized MediaInfo fields for codecs, bit depth and the 128 kb/s audio minimum with its WEB-DL exception. Verify embedded or standalone AC-3 compatibility for TrueHD. One representative MediaInfo report cannot establish consistency across a pack.
+
+Disc structures, printed media, audiobooks and entries without matching MAL metadata are outside this tool's scope. The local 16 MiB torrent limit is a tool limit. The managed base torrent is a comparison reference and may contain a placeholder announce. **Do not upload or seed the UA base.**
+
+## Manual checks before submitting
+
+- Check duplicates and group/resolution ownership on AnimeZ. For ongoing shows, confirm sequence, consent or transfer, and any applicable three-week lapse from episode availability. Finale exclusivity ends one week after the finale with finished status confirmed by AniDB or MAL.
+- Confirm source quality, rights and embargoes. Review original audio, compatible tracks, subtitles, and eligibility for RAW or hardsubbed versions. Keep external subtitles out of the torrent.
+- Credit the group in English release notes. Review the adult flag and screenshot content, including visible hardsubs where applicable. Use original uncropped captures without spoilers or prohibited imagery.
+- Confirm connectability and capacity to seed for at least 24 of the first 48 hours or until three additional seeders exist.
+- Follow the [upload guide](https://animez.to/guides/how-to-create-and-upload-torrent) to create a private torrent with your account announce and submit manually. Download the site's resulting torrent, compare it below, and have the client verify the files before seeding.
 
 ## Compare the downloaded torrent
 

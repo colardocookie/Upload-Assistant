@@ -170,7 +170,7 @@ def test_cli_preview(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.
     monkeypatch.setattr(sys, "argv", argv)
     main()
     result = json.loads(capsys.readouterr().out)
-    assert result["name"] == "Example (Season 02) - 01-06 (2026) [Group]"
+    assert result["name"] == "Example (2026) (Season 02) - 01-06 [Group]"
     assert result["base"] == "BASE.torrent"
     monkeypatch.setattr(sys, "argv", [*argv, "--episodes", "01-08"])
     with pytest.raises(SystemExit) as error:
@@ -190,3 +190,74 @@ def test_cli_verify(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.C
         main()
     assert error.value.code == 2
     assert "sensitive-value" not in capsys.readouterr().err
+
+
+def test_collection_labels_and_title(job: Path):
+    assert prepare(job, **RECORD)["collection"] == "Single"
+    with pytest.raises(ValueError, match="Finished TV"):
+        prepare(job, airing="finished", **RECORD)
+    update(job, episode="E1148-E1186", tv_pack=True, season=33, tag="--ZR-")
+    batch = prepare(job, specials=True, **RECORD)
+    assert batch["name"] == "Example (Season 33) - 1148-1186 + Specials (2026) [-ZR-]"
+    assert batch["collection"] == "Batch"
+    with pytest.raises(ValueError, match="ongoing"):
+        prepare(job, complete=True, airing="ongoing", **RECORD)
+    with pytest.raises(ValueError, match="remux"):
+        prepare(job, extras=True, **RECORD)
+    update(job, episode="E01-E12", type="REMUX")
+    complete = prepare(job, complete=True, extras=True, **RECORD)
+    assert complete["name"] == "Example + Extras (2026) [-ZR-]"
+    assert complete["collection"] == "Complete"
+    assert complete["episodes"] == "01-12"
+
+
+@pytest.mark.parametrize(
+    ("audio", "subs", "tag"),
+    [
+        (["ja", "eng"], [], "Dual Audio"),
+        (["Japanese, French", "English"], [], "Multi Audio"),
+        (["English"], [], "English Dubbed"),
+        (["Japanese"], ["French"], "RAW"),
+        (["Japanese"], ["English"], ""),
+        (["Japanese"], [], ""),
+    ],
+)
+def test_anime_language_tags(job: Path, audio: list[str], subs: list[str], tag: str):
+    update(job, original_language="ja", audio_languages=audio, subtitle_languages=subs)
+    result = prepare(job, **RECORD)
+    assert result["name"] == "Example - 00 (2026) [Group]" + (f" [{tag}]" if tag else "")
+
+
+def test_media_tags_and_compatibility(job: Path):
+    report = job / "MEDIAINFO_CLEANPATH.txt"
+    report.write_text("General\nVideo\nFormat : HEVC\nBit depth : 10 bits\nHDR format : HDR10+\nAudio #1\nFormat : MLP FBA\n")
+    preview = prepare(job, **RECORD)
+    assert preview["name"].endswith("[HDR10+] [HEVC] [10-bit]")
+    assert any("AC-3" in check for check in preview["manual_checks"])
+    report.write_text(report.read_text() + "Audio #2\nFormat : AC-3\n")
+    assert not any("AC-3" in check for check in prepare(job, **RECORD)["manual_checks"])
+
+
+@pytest.mark.parametrize(
+    ("field", "error"), [("Format : AV1", "video codec"), ("Bit depth : 12 bits", "10-bit"), ("Format : VP9", "video codec"), ("Audio #2\nFormat : Vorbis", "audio codec")]
+)
+def test_invalid_media(job: Path, field: str, error: str):
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(f"General\nVideo\n{field}\nAudio\nFormat : AAC\n")
+    with pytest.raises(ValueError, match=error):
+        prepare(job, **RECORD)
+
+
+def test_bitrate_exception(job: Path):
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nFormat : AVC\nAudio\nFormat : AAC LC\nBit rate : 96 kb/s\n")
+    update(job, type="WEBRIP")
+    with pytest.raises(ValueError, match="128"):
+        prepare(job, **RECORD)
+    update(job, type="WEBDL")
+    assert prepare(job, **RECORD)["ua_type"] == "WEBDL"
+
+
+@pytest.mark.parametrize("extension", ["iso", "m2ts", "webm", "ts", "m4v", "zip", "ass"])
+def test_container_rules(job: Path, extension: str):
+    write(job / "BASE.torrent", {**INFO, b"name": f"Example.{extension}".encode()})
+    with pytest.raises(ValueError, match="private v1"):
+        prepare(job, **RECORD)
