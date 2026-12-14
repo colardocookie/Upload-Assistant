@@ -25,7 +25,10 @@ VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".ogg", ".ogm"}
 
 def _read_torrent(path: Path) -> dict[bytes, Any]:
     with path.open("rb") as handle:
-        raw = handle.read(MAX_TORRENT + 1)
+        return _decode_torrent(handle.read(MAX_TORRENT + 1))
+
+
+def _decode_torrent(raw: bytes) -> dict[bytes, Any]:
     if len(raw) > MAX_TORRENT:
         raise ValueError("Torrent exceeds the local 16 MiB limit")
     try:
@@ -61,20 +64,52 @@ def _read_torrent(path: Path) -> dict[bytes, Any]:
     return data
 
 
+def animez_announce(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        return (
+            not re.search(r"[\s\\]", url)
+            and parsed.scheme == "https"
+            and (host == "animez.to" or host.endswith(".animez.to"))
+            and parsed.username is None
+            and parsed.port in (None, 443)
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
+
+
+def make_candidate(base: Path, announce: str) -> bytes:
+    if not animez_announce(announce):
+        raise ValueError("Expected a personal HTTPS AnimeZ announce")
+    url = urlsplit(announce)
+    if url.path.rstrip("/") in {"", "/announce"} and not url.query:
+        raise ValueError("Expected a personal HTTPS AnimeZ announce")
+    info = _read_torrent(base)[b"info"]
+    info.pop(b"source", None)
+    info.pop(b"entropy", None)
+    try:
+        return bencodepy.encode({b"announce": announce.encode("ascii"), b"info": info})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    except UnicodeEncodeError:
+        raise ValueError("Expected a personal HTTPS AnimeZ announce") from None
+
+
 def verify(base: Path, published: Path, *, source: str | None = None, expected_hash: str | None = None) -> str:
-    original = _read_torrent(base)[b"info"]
+    return _verify_payload(_read_torrent(base)[b"info"], published, source=source, expected_hash=expected_hash)
+
+
+def verify_candidate(candidate: bytes, published: Path) -> str:
+    """Compare against the submitted bytes even if the base file has since changed."""
+    return _verify_payload(_decode_torrent(candidate)[b"info"], published)
+
+
+def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str | None = None, expected_hash: str | None = None) -> str:
     final = _read_torrent(published)
     info = final[b"info"]
     try:
         announce = cast(bytes, final[b"announce"])
-        url = urlsplit(announce.decode("ascii"))
-        if (
-            url.scheme != "https"
-            or not url.hostname
-            or not (url.hostname == "animez.to" or url.hostname.endswith(".animez.to"))
-            or url.username is not None
-            or url.port not in (None, 443)
-        ):
+        if not animez_announce(announce.decode("ascii")):
             raise ValueError
         if final.get(b"announce-list", [[announce]]) != [[announce]] or any(key in final for key in (b"url-list", b"httpseeds", b"nodes")):
             raise ValueError

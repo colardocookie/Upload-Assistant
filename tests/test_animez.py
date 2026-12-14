@@ -4,13 +4,16 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import bencodepy
+import httpx
 import pytest
 from PIL import Image
 
 from src import screenshot_manifest
 from src.torrent_manifest import TorrentManifest
+from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZUploadError
 from src.trackers.animez import main, prepare, verify
 
 INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
@@ -261,3 +264,153 @@ def test_container_rules(job: Path, extension: str):
     write(job / "BASE.torrent", {**INFO, b"name": f"Example.{extension}".encode()})
     with pytest.raises(ValueError, match="private v1"):
         prepare(job, **RECORD)
+
+
+
+@pytest.fixture
+def animez_transport():
+    requests: list[httpx.Request] = []
+    replies: dict[str, httpx.Response | httpx.RequestError] = {}
+    download = bencodepy.encode({b"announce": b"https://tracker.animez.to/announce/test", b"info": FINAL})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "animez.to"
+        requests.append(request)
+        path = request.url.path
+        if path in replies:
+            response = replies[path]
+            if isinstance(response, httpx.RequestError):
+                raise response
+            return response
+        if path == "/upload":
+            return httpx.Response(
+                200,
+                text='<form action="/torrents"><input name="_token" value="fictional"><input name="torrent" type="file"></form>',
+            )
+        if path == "/torrents":
+            return httpx.Response(302, headers={"Location": "/torrents/73/edit"})
+        if path == "/torrents/73/screenshots":
+            return httpx.Response(201, json={"success": True, "image": {"id": len(requests)}})
+        if path == "/torrents/73":
+            return httpx.Response(303, headers={"Location": "/torrents/73-example"})
+        if path == "/torrents/73/download":
+            return httpx.Response(200, content=download)
+        pytest.fail(f"Unexpected request: {request.method} {path}")
+
+    return httpx.MockTransport(handler), requests, replies, download
+
+
+UPLOAD_SELECTION: AnimeZSelection = {"anime_id": 42, "mal_id": 123, "title": "Example", "year": 2026, "format_name": "TV"}
+UPLOAD_FIELDS = AnimeZFormValues("1080p", "WEB-DL", "single", (80, 45), (45, 50))
+TEST_ANNOUNCE = "https://tracker.animez.to/announce/sample"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_receipt", [False, True])
+async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: bool):
+    transport, requests, replies, downloaded = animez_transport
+    if json_receipt:
+        replies["/torrents/73"] = httpx.Response(200, json={"success": True, "torrent_url": "https://animez.to/torrents/73"})
+        replies["/upload"] = httpx.Response(
+            200, text='<meta name="csrf-token" content="fictional"><form action="/torrents"><input name="torrent" type="file"></form>'
+        )
+    base = job / "BASE.torrent"
+    original = base.read_bytes()
+    (job / "[ANIMEZ].torrent").write_bytes(b"previously saved")
+    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as session:
+        result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/upload"),
+        ("POST", "/torrents"),
+        *[("POST", "/torrents/73/screenshots")] * 6,
+        ("POST", "/torrents/73"),
+        ("GET", "/torrents/73/download"),
+    ]
+    draft = requests[1].content
+    assert b'name="anime_id"\r\n\r\n42' in draft
+    assert b'name="torrent"; filename="upload.torrent"' in draft
+    candidate = draft.split(b"Content-Type: application/x-bittorrent\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
+    assert bencodepy.decode(candidate) == {
+        b"announce": TEST_ANNOUNCE.encode(),
+        b"info": {key: value for key, value in INFO.items() if key != b"source"},
+    }
+    assert all(request.headers["X-CSRF-Token"] == "fictional" and b'name="screenshot"' in request.content for request in requests[2:8])
+    publish = parse_qs(requests[-2].content.decode())
+    assert publish["languages[]"] == ["80", "45"]
+    assert publish["subtitles[]"] == ["45", "50"]
+    assert publish["_method"] == ["PATCH"]
+    assert publish["is_draft"] == ["0"]
+    assert publish["collection_type"] == ["single"]
+    assert "file_ids[]" not in publish
+    assert result.torrent_id == 73
+    assert result.torrent == job / "[ANIMEZ].torrent"
+    assert result.torrent.read_bytes() == downloaded
+    assert result.info_hash == hashlib.sha1(bencodepy.encode(FINAL), usedforsecurity=False).hexdigest()
+    assert base.read_bytes() == original
+    assert not list(job.glob(".animez-*.torrent"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "response", "draft_id", "calls", "message"),
+    [
+        ("/upload", httpx.Response(200, text='<meta name="csrf-token" content="login-token">'), None, 1, "upload form"),
+        ("/upload", httpx.Response(302, headers={"Location": "/login"}), None, 1, "upload form"),
+        ("/torrents", httpx.ReadTimeout("sensitive request"), None, 2, "draft status is unknown"),
+        ("/torrents", httpx.Response(302, headers={"Location": "https://elsewhere.invalid/torrents/73/edit"}), None, 2, "confirm a draft"),
+        ("/torrents/73/screenshots", httpx.Response(422, json={"success": False}), 73, 3, "attachment"),
+        ("/torrents/73/screenshots", httpx.Response(200, json={"success": True, "image": {"id": 12}}), 73, 4, "distinct"),
+        ("/torrents/73", httpx.ReadTimeout("sensitive request"), 73, 9, "publish status is unknown"),
+        ("/torrents/73", httpx.Response(302, headers={"Location": "/torrents/73/edit"}), 73, 9, "confirm publication"),
+        ("/torrents/73", httpx.Response(200, json={"success": True, "url": "/torrents/74"}), 73, 9, "confirm publication"),
+        ("/torrents/73", httpx.Response(200, json={"success": False, "url": "/torrents/73"}), 73, 9, "confirm publication"),
+        ("/torrents/73/download", httpx.Response(302, headers={"Location": "https://elsewhere.invalid/73.torrent"}), 73, 10, "did not return"),
+        ("/torrents/73/download", httpx.Response(200, content=b"<html>login</html>"), 73, 10, "saved and verified"),
+    ],
+)
+async def test_animez_stops_on_unverified_response(
+    job: Path, animez_transport: Any, path: str, response: httpx.Response | httpx.RequestError, draft_id: int | None, calls: int, message: str
+):
+    transport, requests, replies, _ = animez_transport
+    replies[path] = response
+    output = job / "[ANIMEZ].torrent"
+    output.write_bytes(b"previously saved")
+    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as session:
+        with pytest.raises(AnimeZUploadError, match=message) as caught:
+            await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
+    assert caught.value.torrent_id == draft_id
+    assert "sensitive" not in str(caught.value)
+    assert len(requests) == calls
+    assert requests[-1].url.path == path
+    assert output.read_bytes() == b"previously saved"
+    assert not list(job.glob(".animez-*.torrent"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_animez_rejects_unusable_download(job: Path, animez_transport: Any, monkeypatch: pytest.MonkeyPatch, oversized: bool):
+    transport, _, replies, _ = animez_transport
+    if oversized:
+        monkeypatch.setattr("src.trackers.AVISTAZ.animez.MAX_TORRENT", 128)
+        content = b"x" * 129
+        message = "exceeds"
+    else:
+        content = bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**FINAL, b"pieces": b"z" * 20}})
+        message = "saved and verified"
+    replies["/torrents/73/download"] = httpx.Response(200, content=content)
+    async with httpx.AsyncClient(transport=transport) as session:
+        with pytest.raises(AnimeZUploadError, match=message) as caught:
+            await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
+    assert caught.value.torrent_id == 73
+    assert not (job / "[ANIMEZ].torrent").exists()
+    assert not list(job.glob(".animez-*.torrent"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("announce", ["https://tracker.animez.to/announce", "https://tracker.animez.to.invalid/announce/sample"])
+async def test_animez_checks_announce_before_network(job: Path, animez_transport: Any, announce: str):
+    transport, requests, _, _ = animez_transport
+    async with httpx.AsyncClient(transport=transport) as session:
+        with pytest.raises(ValueError, match="personal HTTPS AnimeZ announce"):
+            await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=announce)
+    assert not requests
