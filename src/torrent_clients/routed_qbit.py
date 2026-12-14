@@ -32,6 +32,9 @@ class Target:
         return torrent_endpoint(self.name)
 
     async def inventory(self, infohash: str = "", *, owner_path: str = "") -> list[dict[str, Any]]:
+        # A new inventory starts a new ownership decision, including after
+        # waiting for another tracker to finish its check.
+        self._sources.clear()
         if self.native:
             rows = await self.native.torrents(self.root, infohash, owner_path=owner_path)
         elif self.access:
@@ -47,6 +50,21 @@ class Target:
         if not isinstance(rows, list):
             raise RouteHold("Could not verify client inventory.")
         return [row for row in cast(list[dict[str, Any]], rows) if not infohash or row["hash"].lower() == infohash.lower()]
+
+    async def has_active_checks(self) -> bool:
+        if self.native:
+            rows = await self.native.probe(self.root, 'string(State) == "checkingDL" || string(State) == "checkingUP" || string(State) == "checkingResumeData"', limit=1)
+        elif self.access:
+            rows = await self.clients._qbit_read(
+                self.access,
+                "/api/v2/torrents/info",
+                {"filter": "checking", "limit": "1"},
+                lambda qbt: qbt.torrents_info(status_filter="checking", limit=1),
+                "check recheck queue",
+            )
+        else:
+            raise RouteHold("Destination unavailable.")
+        return bool(rows and rows[0].get("state") in {"checkingDL", "checkingUP", "checkingResumeData"})
 
     async def files(self, infohash: str) -> list[dict[str, Any]]:
         if not re.fullmatch(r"[\da-fA-F]{40}|[\da-fA-F]{64}", infohash):

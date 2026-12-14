@@ -211,7 +211,13 @@ class Qui:
             raise RouteHold("Invalid Qui inventory.")
         return batch, total, more
 
-    async def torrents(self, root: str, infohash: str = "", *, owner_path: str = "") -> list[dict[str, Any]]:
+    async def probe(self, root: str, expr: str, *, limit: int) -> list[dict[str, Any]]:
+        """One filtered page only. Never retry an unsupported expression unfiltered."""
+        filters = urlencode({"filters": json.dumps({"expr": expr})})
+        data = _json(await self.request(f"{root}?page=0&limit={limit}&sort=added_on&order=desc&{filters}"))
+        return self._page(data)[0]
+
+    async def torrents(self, root: str, infohash: str = "", *, owner_path: str = "", probe_size: int | None = None) -> list[dict[str, Any]]:
         query = "limit=2000&sort=added_on&order=asc"
         if infohash:
             query += "&" + urlencode({"filters": json.dumps({"hashes": [infohash.lower()]})})
@@ -223,7 +229,12 @@ class Qui:
                 f"{anchor} startsWith ContentPath"
                 + r' || ContentPath == "" || ContentPath contains "\\" || ContentPath contains "//" || ContentPath contains "/./" || ContentPath endsWith "/."'
             )
+            if probe_size is not None:
+                expr = f"!AutoManaged && Progress == 1 && AmountLeft == 0 && TotalSize == {probe_size} && ({expr})"
+                return await self.probe(root, expr, limit=32)
             query += "&" + urlencode({"filters": json.dumps({"expr": expr})})
+        elif probe_size is not None:
+            return []
         # New additions normally sort last. Restart once if the pages drift.
         for _ in range(2):
             rows: list[dict[str, Any]] = []
