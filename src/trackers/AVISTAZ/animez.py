@@ -14,6 +14,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 
 from src import payload_preview
+from src.anidb_titles import resolve_anidb_main_title
 from src.console import PromptBlockedError, check_prompt_allowed, logger
 from src.cookie_auth import CookieValidator
 from src.dupe_checking import DupeEntry
@@ -74,6 +75,7 @@ class AnimeZRecord:
     airing: str | None
     main_title: str
     episode_count: int
+    anidb_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -373,7 +375,8 @@ def _record(item: dict[str, Any], meta: Meta) -> AnimeZRecord | None:
     status = str(item.get("status") or "").strip().casefold()
     airing = {"airing": "ongoing", "releasing": "ongoing", "ongoing": "ongoing", "finished": "finished", "completed": "finished"}.get(status)
     episode_count = _number(item.get("episode_count") or item.get("episodes"))
-    return AnimeZRecord(anime_id, title, year, format_name, airing, main_title, episode_count)
+    anidb_id = _number(external.get("anidb") or external.get("anidb_id") or item.get("anidb_id"))
+    return AnimeZRecord(anime_id, title, year, format_name, airing, main_title, episode_count, anidb_id)
 
 
 def _normalized(value: str) -> str:
@@ -771,6 +774,14 @@ class AnimeZTracker:
             )
         return results
 
+    async def _lookup_anidb_main_title(self, meta: Meta, record: AnimeZRecord) -> str:
+        return await resolve_anidb_main_title(
+            mal_id=meta.mal_id,
+            anidb_id=record.anidb_id,
+            base_dir=meta.base_dir or "",
+            config=self.config,
+        )
+
     async def _ask_entry(self, meta: Meta, records: list[AnimeZRecord]) -> AnimeZRecord | None:
         choices = {str(item.id): f"{item.title} ({item.year}, {item.format_name}) #{item.id}" for item in records}
         answer = await ask(
@@ -883,6 +894,8 @@ class AnimeZTracker:
 
         coverage = _resolved_coverage(meta, record.format_name)
         title = _main_title(meta, record)
+        if not title:
+            title = await self._lookup_anidb_main_title(meta, record)
         if not title:
             provisional, _ = self._provisional_for_record(meta, record, record.title, coverage)
             if allow_prompt and is_interactive(meta):
@@ -1006,6 +1019,8 @@ class AnimeZTracker:
             record = chosen
         coverage = _resolved_coverage(meta, record.format_name)
         title = _main_title(meta, record)
+        if not title:
+            title = await self._lookup_anidb_main_title(meta, record)
         if not title:
             provisional, _ = self._provisional_for_record(meta, record, record.title, coverage)
             title = await self._ask_title(meta, record, provisional)

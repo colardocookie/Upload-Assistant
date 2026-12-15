@@ -1,4 +1,5 @@
 # ruff: noqa: S101
+import gzip
 import hashlib
 import json
 import sys
@@ -13,6 +14,7 @@ import pytest
 from PIL import Image
 
 from src import screenshot_manifest, webui_events
+from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_cache, parse_anidb_main_titles, resolve_anidb_main_title
 from src.exceptions import TrackerRuleError
 from src.meta import Meta
 from src.torrent_manifest import TorrentManifest
@@ -467,8 +469,12 @@ def native_tracker(animez_transport: Any, monkeypatch: pytest.MonkeyPatch) -> An
         cookies.set("fictional_member", "fixture", domain="animez.to")
         return cookies.jar
 
+    async def no_anidb_lookup(_meta: Meta, _record: Any) -> str:
+        return ""
+
     monkeypatch.setattr(tracker.cookie_validator, "load_session_cookies", load_cookies)
     monkeypatch.setattr(tracker, "_session", lambda cookies: httpx.AsyncClient(cookies=cookies, transport=transport))
+    monkeypatch.setattr(tracker, "_lookup_anidb_main_title", no_anidb_lookup)
     return tracker
 
 
@@ -906,3 +912,95 @@ async def test_animez_non_pack_tops_up_screenshots_and_validates_before_field_pr
     assert captured_counts == [2]
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["subtitles[]"] == ["45", "5", "52"]
+
+
+@pytest.mark.asyncio
+async def test_animez_auto_resolves_anidb_main_title_without_prompting(
+    job: Path,
+    native_job: Meta,
+    native_tracker: AnimeZTracker,
+    native_catalog: dict[str, Any],
+    animez_transport: Any,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clear_anidb_title_cache()
+    _, requests, replies, _ = animez_transport
+    del native_catalog["animes"][0]["title_anidb"]
+    native_catalog["animes"][0]["title_romaji"] = "Wrong Catalog Alias"
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+
+    xml_body = gzip.compress(
+        b"""<?xml version="1.0" encoding="UTF-8"?>
+        <animetitles>
+          <anime aid="15403">
+            <title type="official" xml:lang="en">English Alias</title>
+            <title type="main" xml:lang="x-jat">Exact AniDB Main Title (2026)</title>
+          </anime>
+        </animetitles>"""
+    )
+    external_calls: list[str] = []
+
+    def external_handler(request: httpx.Request) -> httpx.Response:
+        external_calls.append(str(request.url))
+        if str(request.url).startswith(ARM_IDS_URL):
+            assert request.url.params.get("source") == "myanimelist"
+            assert request.url.params.get("id") == "123"
+            return httpx.Response(200, json={"anidb": 15403})
+        if str(request.url) == ANIDB_TITLES_URL:
+            assert "Upload-Assistant" in request.headers.get("User-Agent", "")
+            return httpx.Response(200, content=xml_body)
+        pytest.fail(f"Unexpected external request: {request.url}")
+
+    external_transport = httpx.MockTransport(external_handler)
+
+    async def lookup(meta: Meta, record: Any) -> str:
+        async with httpx.AsyncClient(transport=external_transport) as client:
+            return await resolve_anidb_main_title(
+                mal_id=meta.mal_id,
+                anidb_id=record.anidb_id,
+                base_dir=meta.base_dir or "",
+                config=native_tracker.config,
+                client=client,
+            )
+
+    def fail_prompt(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("AniDB main title should resolve automatically without prompting")
+
+    monkeypatch.setattr(native_tracker, "_lookup_anidb_main_title", lookup)
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", fail_prompt)
+
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Exact AniDB Main Title (2026) - 00 [Group]"
+    assert preview.find("provisional_name") is None
+    assert await native_tracker.upload(native_job)
+
+    # Cached across preview + upload (only 1 ARM call + 1 AniDB dump fetch total).
+    assert len(external_calls) == 2
+    draft = next(req for req in requests if req.url.path == "/torrents")
+    assert f'name="name"\r\n\r\n{preview.name}'.encode() in draft.content
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    assert parse_qs(publish.content.decode())["name"] == [preview.name]
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+
+    # Re-reading after clearing memory cache uses the on-disk 24h+ cache without re-fetching AniDB.
+    clear_anidb_title_cache()
+    native_catalog["animes"][0]["external_ids"]["anidb"] = 15403
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    preview_again = await native_tracker.get_payload_preview(native_job)
+    assert preview_again.name == "Exact AniDB Main Title (2026) - 00 [Group]"
+    assert len(external_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anidb_resolver_rejects_ambiguous_arm_and_unsafe_xml(tmp_path: Path):
+    clear_anidb_title_cache()
+    with pytest.raises(ValueError, match="DTD"):
+        parse_anidb_main_titles(b'<!DOCTYPE animetitles [<!ENTITY x "y">]><animetitles/>')
+
+    def ambiguous_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(ARM_IDS_URL):
+            return httpx.Response(200, json=[{"anidb": 100}, {"anidb": 200}])
+        pytest.fail(f"Should not fetch AniDB titles on ambiguous ARM mapping: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ambiguous_handler)) as client:
+        assert await resolve_anidb_main_title(mal_id=999999, base_dir=tmp_path, client=client) == ""
