@@ -54,6 +54,14 @@ The [upload rules](https://animez.to/rules/upload-rules) mention a bot source ta
 
 Staff also noted that some form fields use Tom Select. In the browser, inspect the original input or select element's `name` and its `element.tomselect.getValue()`. A multi-select can return an array. Compare those values with the matching `FormData.getAll(name)` entries to verify how the form sends them. Capture only the specific field names and option values needed for the mapping. [Tom Select API](https://tom-select.js.org/docs/api/)
 
+## Inspect the member form without submitting
+
+Open the AnimeZ upload form or an existing draft in your signed-in browser. Paste the contents of [`scripts/animez-form-inspector.js`](../scripts/animez-form-inspector.js) into the DevTools Console. The script prints JSON with the form path, field names, and the current and loaded option values for a fixed set of release fields. Sensitive fields contribute names and types only. The script reads the open page without sending any requests.
+
+Tom Select can load additional options after you interact with a field. Open or search those controls normally and rerun the script to capture the loaded choices. An empty array means the script found no matching form. A publish response must be verified separately.
+
+Run the inspector against simulated forms with `node --test tests/animez_form_inspector.test.cjs`.
+
 ## Test the upload adapter offline
 
 ```sh
