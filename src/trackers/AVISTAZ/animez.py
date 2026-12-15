@@ -1,16 +1,23 @@
-"""Unregistered AnimeZ web adapter for the ExoticaZ-style draft workflow."""
+"""AnimeZ web adapter for the ExoticaZ-style draft workflow."""
 
+import json
 import re
 from contextlib import suppress
 from dataclasses import dataclass
+from http.cookiejar import CookieJar
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
+from src import payload_preview
+from src.console import logger
+from src.cookie_auth import CookieValidator
+from src.exceptions import TrackerRuleError
+from src.meta import Meta
 from src.trackers.animez import MAX_TORRENT, make_candidate, prepare, verify_candidate
 
 ORIGIN = "https://animez.to"
@@ -39,6 +46,8 @@ class AnimeZFormValues:
     subtitles: tuple[int, ...]
     description: str = ""
     anonymous: bool = False
+    episode_start: int | None = None
+    episode_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,14 @@ def _json_object(response: httpx.Response) -> dict[str, object]:
     return cast(dict[str, object], data) if isinstance(data, dict) else {}
 
 
+def _failure_detail(response: httpx.Response) -> str:
+    errors = _json_object(response).get("errors") if response.status_code == 422 else None
+    form_fields = {"anime_id", "format", "name", "media_info", "torrent", "screenshot", "resolution", "rip_type", "collection_type", "languages", "subtitles"}
+    rejected = sorted(form_fields.intersection(cast(dict[str, object], errors))) if isinstance(errors, dict) else []
+    fields = f", fields: {', '.join(rejected)}" if rejected else ""
+    return f"HTTP {response.status_code}{fields}"
+
+
 class AnimeZ:
     """Run an explicitly reviewed job with an injected session and no client handoff."""
 
@@ -82,7 +99,7 @@ class AnimeZ:
         except httpx.RequestError:
             raise AnimeZUploadError("Could not load the AnimeZ upload form") from None
         if response.status_code != 200:
-            raise AnimeZUploadError("AnimeZ did not return an upload form for this session")
+            raise AnimeZUploadError(f"AnimeZ did not return an upload form for this session ({_failure_detail(response)})")
         page = BeautifulSoup(response.text, "html.parser")
         for form in page.find_all("form", action=True):
             action = form.get("action")
@@ -108,7 +125,7 @@ class AnimeZ:
             raise AnimeZUploadError("AnimeZ draft status is unknown. Check drafts before retrying") from None
         match = re.fullmatch(r"/torrents/([1-9][0-9]*)/edit/?", _site_path(response.headers.get("location", "")))
         if response.status_code not in {302, 303} or match is None:
-            raise AnimeZUploadError("AnimeZ did not confirm a draft. Check drafts before retrying")
+            raise AnimeZUploadError(f"AnimeZ did not confirm a draft ({_failure_detail(response)}). Check drafts before retrying")
         return int(match[1])
 
     async def _attach_screenshots(self, torrent_id: int, token: str, screenshots: list[tuple[str, bytes, str]]) -> None:
@@ -137,7 +154,7 @@ class AnimeZ:
                 or not str(image_id).strip()
                 or str(image_id) in attached
             ):
-                raise AnimeZUploadError("AnimeZ did not confirm a distinct screenshot attachment", torrent_id)
+                raise AnimeZUploadError(f"AnimeZ did not confirm a distinct screenshot attachment ({_failure_detail(response)})", torrent_id)
             attached.add(str(image_id))
 
     async def _publish(self, torrent_id: int, data: dict[str, str | list[str]]) -> None:
@@ -153,7 +170,7 @@ class AnimeZ:
             if payload.get("success") is True and isinstance(location, str):
                 target = location
         if not re.fullmatch(rf"/torrents/{torrent_id}(?:-[^/]+)?/?", _site_path(target)):
-            raise AnimeZUploadError("AnimeZ did not confirm publication", torrent_id)
+            raise AnimeZUploadError(f"AnimeZ did not confirm publication ({_failure_detail(response)})", torrent_id)
 
     async def _download(self, torrent_id: int, candidate: bytes, output: Path) -> AnimeZUpload:
         path: Path | None = None
@@ -161,7 +178,7 @@ class AnimeZ:
             url = f"{ORIGIN}/torrents/{torrent_id}/download"
             async with self.session.stream("GET", url, follow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise AnimeZUploadError("AnimeZ published the release but did not return the finalized torrent", torrent_id)
+                    raise AnimeZUploadError(f"AnimeZ published the release but did not return the finalized torrent (HTTP {response.status_code})", torrent_id)
                 with NamedTemporaryFile(dir=output.parent, prefix=".animez-", suffix=".torrent", delete=False) as file:
                     path = Path(file.name)
                     async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
@@ -179,7 +196,7 @@ class AnimeZ:
                 with suppress(OSError):
                     path.unlink(missing_ok=True)
 
-    async def upload(self, job: Path, selection: AnimeZSelection, fields: AnimeZFormValues, *, announce: str) -> AnimeZUpload:
+    async def upload(self, job: Path, selection: AnimeZSelection, fields: AnimeZFormValues, *, announce: str, meta: Meta | None = None) -> AnimeZUpload:
         """Submit a reviewed job once and save its verified site torrent."""
         if not all(value.strip() for value in (fields.resolution, fields.rip_type, fields.collection_type)):
             raise ValueError("Supply the AnimeZ form values for resolution, rip type and collection")
@@ -187,7 +204,7 @@ class AnimeZ:
             raise ValueError("Supply the AnimeZ form IDs for audio and subtitle languages")
 
         job = job.resolve(strict=True)
-        review = prepare(job, **selection)
+        review = prepare(job, **selection, meta=meta)
         base = job / review["base"]
         output = job / "[ANIMEZ].torrent"
         if base.resolve() == output.resolve():
@@ -217,5 +234,146 @@ class AnimeZ:
             "description": fields.description,
             "is_anonymous": "1" if fields.anonymous else "0",
         }
+        if fields.episode_start is not None:
+            publish["episode_start"] = str(fields.episode_start)
+        if fields.episode_end is not None:
+            publish["episode_end"] = str(fields.episode_end)
         await self._publish(torrent_id, publish)
         return await self._download(torrent_id, torrent, output)
+
+
+class AnimeZTracker:
+    """Expose the member web flow through UA's normal tracker dispatcher."""
+
+    tracker = "ANIMEZ"
+    display_name = "AnimeZ"
+    auth_type = "cookies"
+    base_url = ORIGIN
+    torrent_url = f"{ORIGIN}/torrents/"
+    tracker_urls = ("animez.to", "tracker.animez.to")
+    source_flag = "ANIMEZ"
+    supported_categories = ("TV", "MOVIE")
+    supports_screenshots = True
+    optional_setup_keys = ("upload_profile",)
+    banned_groups: tuple[str, ...] = ()
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.settings: dict[str, Any] = config.get("TRACKERS", {}).get(self.tracker, {})
+        self.cookie_validator = CookieValidator(config)
+
+    def _session(self, cookies: CookieJar) -> httpx.AsyncClient:
+        return httpx.AsyncClient(cookies=cookies, timeout=60)
+
+    def _profile(self, meta: Meta) -> tuple[AnimeZSelection, AnimeZFormValues]:
+        configured = self.settings.get("upload_profile")
+        path = Path(configured) if configured else Path(meta.base_dir) / "data" / "animez-upload.json"
+        try:
+            raw: object = json.loads(path.read_text(encoding="utf-8-sig"))
+        except OSError, ValueError:
+            raise TrackerRuleError("Set up data/animez-upload.json with the reviewed AnimeZ release and form values") from None
+        if not isinstance(raw, dict):
+            raise TrackerRuleError("The AnimeZ upload profile must be a JSON object")
+        profile = cast(dict[str, Any], raw)
+        if meta.path is None or profile.get("release") != Path(meta.path).name:
+            raise TrackerRuleError("The AnimeZ upload profile does not match this release's file or directory name")
+        if profile.get("duplicates_checked") is not True:
+            raise TrackerRuleError("Review existing AnimeZ uploads for this release and set duplicates_checked in its upload profile")
+        try:
+            selection = cast(AnimeZSelection, profile["selection"])
+            if not isinstance(selection, dict) or selection["mal_id"] != meta.mal_id or selection["anime_id"] <= 0:
+                raise ValueError
+            fields = AnimeZFormValues(**profile["fields"])
+            if not all(isinstance(value, str) and value.strip() for value in (fields.resolution, fields.rip_type, fields.collection_type)):
+                raise ValueError
+            if not isinstance(fields.languages, (list, tuple)) or not isinstance(fields.subtitles, (list, tuple)):
+                raise ValueError
+        except KeyError, TypeError, ValueError:
+            raise TrackerRuleError("Check the AnimeZ catalog selection, matching MAL ID, and upload form values in the profile") from None
+        return selection, fields
+
+    def get_additional_checks(self, meta: Meta) -> bool:
+        self._profile(meta)
+        return True
+
+    async def search_existing(self, meta: Meta) -> list[dict[str, str]]:
+        # This test build uses the duplicate review recorded in the release profile.
+        self._profile(meta)
+        return []
+
+    def _preview_name(self, meta: Meta, selection: AnimeZSelection) -> str:
+        try:
+            return str(prepare(Path(meta.base_dir) / "tmp" / meta.uuid, **selection, meta=meta)["name"])
+        except OSError, TypeError, ValueError:
+            return meta.name
+
+    async def get_name(self, meta: Meta) -> str:
+        try:
+            selection, _ = self._profile(meta)
+        except TrackerRuleError:
+            return meta.name
+        return self._preview_name(meta, selection)
+
+    async def get_payload_preview(self, meta: Meta) -> payload_preview.TrackerPreview:
+        try:
+            selection, fields = self._profile(meta)
+        except TrackerRuleError as error:
+            return payload_preview.describe(self.tracker, {"profile": error.reason}, name=meta.name)
+        values: dict[str, object] = {
+            "name": self._preview_name(meta, selection),
+            "anime_id": selection["anime_id"],
+            "format": selection["format_name"],
+            "resolution": fields.resolution,
+            "rip_type": fields.rip_type,
+            "collection_type": fields.collection_type,
+            "languages": fields.languages,
+            "subtitles": fields.subtitles,
+        }
+        return payload_preview.describe(self.tracker, values)
+
+    async def validate_credentials(self, meta: Meta) -> bool:
+        if meta.debug:
+            return True
+        cookies = await self.cookie_validator.load_session_cookies(meta, self.tracker)
+        if not cookies:
+            return False
+        try:
+            async with self._session(cookies) as session:
+                await AnimeZ(session)._csrf_token()
+        except AnimeZUploadError as error:
+            logger.info(f"ANIMEZ: {error}", extra={"markup": False})
+            meta.tracker_status.setdefault(self.tracker, {})["status_message"] = str(error)
+            return False
+        return True
+
+    async def upload(self, meta: Meta) -> bool:
+        status = meta.tracker_status.setdefault(self.tracker, {})
+        job = Path(meta.base_dir) / "tmp" / meta.uuid
+        try:
+            selection, fields = self._profile(meta)
+            if meta.debug:
+                review = prepare(job, **selection, meta=meta)
+                status["status_message"] = f"Debug mode. Reviewed AnimeZ payload: {review['name']}"
+                status["skip_client_injection"] = True
+                return True
+            announce = self.settings.get("announce_url")
+            if not isinstance(announce, str) or not announce:
+                raise ValueError("Set the personal AnimeZ announce URL in the tracker configuration")
+            cookies = await self.cookie_validator.load_session_cookies(meta, self.tracker)
+            if not cookies:
+                raise ValueError("Add a valid AnimeZ cookie export under data/cookies/ANIMEZ.txt")
+            async with self._session(cookies) as session:
+                result = await AnimeZ(session).upload(job, selection, fields, announce=announce, meta=meta)
+        except AnimeZUploadError as error:
+            if error.torrent_id is not None:
+                status["torrent_id"] = error.torrent_id
+            status["status_message"] = str(error)
+            return False
+        except TrackerRuleError as error:
+            status["status_message"] = error.reason
+            return False
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            status["status_message"] = str(error) if isinstance(error, ValueError) else "Check the AnimeZ profile and the job's torrent, screenshots, and MediaInfo"
+            return False
+
+        status.update(torrent_id=result.torrent_id, status_message=f"AnimeZ published and verified {self.torrent_url}{result.torrent_id}")
+        return True

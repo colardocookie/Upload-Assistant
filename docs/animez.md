@@ -1,6 +1,6 @@
 # AnimeZ offline review
 
-Run these commands from the Upload Assistant checkout with its Python environment active. They read local files only. There is no registered ANIMEZ tracker, login, duplicate search, upload, or torrent client call.
+The standalone `prepare` and `verify` commands read local files only. The TrueNAS test build also offers AnimeZ through the normal tracker selector. See the setup below before selecting it for a real upload.
 
 ## Prepare a manual review
 
@@ -68,6 +68,41 @@ Run the inspector against simulated forms with `node --test tests/animez_form_in
 python -m pytest -q tests/test_animez.py
 ```
 
-The unregistered adapter in `src/trackers/AVISTAZ/animez.py` follows ExoticaZ's draft, image, publish and download sequence with the archived AnimeZ routes. It accepts an injected HTTP session, a reviewed AnimeZ catalog selection and explicit form values for resolution, rip type, collection and language IDs. Tests use `httpx.MockTransport` and fictional torrents. No account or client setup is needed.
+The adapter in `src/trackers/AVISTAZ/animez.py` follows ExoticaZ's draft, image, publish and download sequence with the archived AnimeZ routes. It accepts an injected HTTP session, a reviewed AnimeZ catalog selection and explicit form values for resolution, rip type, collection and language IDs. Tests use `httpx.MockTransport` and fictional torrents. No account or client setup is needed for the tests.
 
-After publication the adapter downloads the torrent through the same session, requires the site-added entropy field, and compares the payload against the exact candidate it submitted. It saves the original site bytes only after validation. The standalone AnimeZ CLI continues to offer `prepare` and `verify` through `python -m src.trackers.animez`. Tracker registration is deferred until the member workflow is verified.
+After publication the adapter downloads the torrent through the same session, requires the site-added entropy field, and compares the payload against the exact candidate it submitted. It saves the original site bytes only after validation.
+
+## Try the native tracker in the TrueNAS test build
+
+Build the test image from this checkout with `docker build -t upload-assistant:truenas-animez-test .`. In a test container, mount your UA state directory at `/state` and the release at the usual content mount. For unmodified screenshots, use `frame_overlay: False` in the UA configuration.
+
+1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt` and set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce in the UA config.
+2. Use the member form inspector to get the field values and manually review the AnimeZ listing for duplicates. Save the reviewed release to `/state/data/animez-upload.json`. The example values below are illustrative. Replace them with the values from the actual form.
+
+   ```json
+   {
+     "release": "Example.S01E03.1080p.mkv",
+     "duplicates_checked": true,
+     "selection": {
+       "anime_id": 42,
+       "mal_id": 123,
+       "title": "Example Show",
+       "year": 2026,
+       "format_name": "TV",
+       "episodes": "03"
+     },
+     "fields": {
+       "resolution": "1080p",
+       "rip_type": "WEB-DL",
+       "collection_type": "single",
+       "languages": [80],
+       "subtitles": [45],
+       "description": "Release notes and group credit"
+     }
+   }
+   ```
+
+   Use the exact source file or directory basename for `release`. Use the internal AnimeZ ID and the matching MAL ID. If the form sends episode range values separately, set `episode_start` and `episode_end` in `fields` as appropriate. The tracker uploads six to nine validated main screenshots, so configure at least six.
+3. Select **AnimeZ** in the WebUI or pass `--trackers ANIMEZ` to the UA container. For a dry run, also pass `--debug`; AnimeZ prepares the release locally. Remove `--debug` to run the real upload through the normal UA confirmation and upload flow.
+
+The TrueNAS test build uses the duplicate review recorded in the release profile. For publication failures, UA shows the failed step, HTTP status when available, and the draft ID when known. Inspect the draft before retrying after an ambiguous response. A successful upload hands the verified site torrent to the configured UA torrent client.

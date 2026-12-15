@@ -1362,6 +1362,7 @@ const trackerNameMap = {
   AITHER: "Aither",
   ALPHARATIO: "AlphaRatio",
   AMIGOSSHARE: "Amigos Share Club",
+  ANIMEZ: "AnimeZ",
   ANTHELION: "Anthelion",
   ASIANCINEMA: "AsianCinema",
   AVISTAZ: "AvistaZ",

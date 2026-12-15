@@ -253,15 +253,17 @@ def prepare(
     airing: str | None = None,
     specials: bool = False,
     extras: bool = False,
+    meta: Meta | None = None,
 ) -> dict[str, Any]:
     """Review one explicitly selected AnimeZ record against a UA job."""
     job = job.resolve(strict=True)
     if job.parent.name != "tmp":
         raise ValueError("Select a release directory under tmp")
-    metadata: object = json.loads((job / "meta.json").read_text(encoding="utf-8-sig"))
-    if not isinstance(metadata, dict):
-        raise ValueError("Expected a UA release metadata object")
-    meta = Meta(cast(dict[str, Any], metadata))
+    if meta is None:
+        metadata: object = json.loads((job / "meta.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(metadata, dict):
+            raise ValueError("Expected a UA release metadata object")
+        meta = Meta(cast(dict[str, Any], metadata))
     if anime_id <= 0 or mal_id <= 0 or str(meta.mal_id) != str(mal_id):
         raise ValueError("Confirm the AnimeZ record and its matching MAL ID")
     if not title.strip() or not 1000 <= year <= 9999 or format_name not in FORMATS or meta.resolution not in RESOLUTIONS:

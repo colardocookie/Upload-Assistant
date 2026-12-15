@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sys
+from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -12,9 +13,12 @@ import pytest
 from PIL import Image
 
 from src import screenshot_manifest
+from src.exceptions import TrackerRuleError
+from src.meta import Meta
 from src.torrent_manifest import TorrentManifest
-from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZUploadError
+from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZTracker, AnimeZUploadError
 from src.trackers.animez import main, prepare, verify
+from src.trackersetup import http_trackers, tracker_class_map
 
 INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
 FINAL = {**INFO, b"source": b"fictional", b"entropy": 73}
@@ -421,3 +425,91 @@ async def test_animez_checks_announce_before_network(job: Path, animez_transport
         with pytest.raises(ValueError, match="personal HTTPS AnimeZ announce"):
             await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=announce)
     assert not requests
+
+@pytest.fixture
+def native_job(job: Path) -> tuple[Meta, Path]:
+    state = job.parent.parent
+    meta = Meta(json.loads((job / "meta.json").read_text()))
+    meta.base_dir = str(state)
+    meta.uuid = job.name
+    meta.path = state / "Example.mkv"
+    profile = state / "data" / "animez-upload.json"
+    profile.parent.mkdir()
+    profile.write_text(
+        json.dumps({
+            "release": meta.path.name,
+            "duplicates_checked": True,
+            "selection": UPLOAD_SELECTION,
+            "fields": {"resolution": "1080p", "rip_type": "WEB-DL", "collection_type": "single", "languages": [80], "subtitles": [45]},
+        }),
+        encoding="utf-8",
+    )
+    # The native tracker receives the current in-memory metadata.
+    (job / "meta.json").unlink()
+    return meta, profile
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_rejected", [False, True])
+async def test_native_animez_dispatcher(job: Path, native_job: tuple[Meta, Path], animez_transport: Any, monkeypatch: pytest.MonkeyPatch, publish_rejected: bool):
+    meta, _ = native_job
+    transport, requests, replies, downloaded = animez_transport
+    assert "ANIMEZ" in http_trackers
+    factory = tracker_class_map["ANIMEZ"]
+    assert factory is AnimeZTracker
+    tracker = factory(config={"TRACKERS": {"ANIMEZ": {"announce_url": TEST_ANNOUNCE}}})
+
+    async def load_cookies(_: Meta, name: str) -> CookieJar:
+        assert name == "ANIMEZ"
+        return CookieJar()
+
+    monkeypatch.setattr(tracker.cookie_validator, "load_session_cookies", load_cookies)
+    monkeypatch.setattr(tracker, "_session", lambda cookies: httpx.AsyncClient(cookies=cookies, transport=transport))
+    assert await tracker.validate_credentials(meta) is False  # Empty cookie jar
+    monkeypatch.setattr(tracker.cookie_validator, "load_session_cookies", lambda meta, name: loaded_nonempty_cookie_jar())
+    assert await tracker.validate_credentials(meta)
+    assert tracker.get_additional_checks(meta)
+    assert await tracker.search_existing(meta) == []
+    preview = await tracker.get_payload_preview(meta)
+    assert preview.name == "Example - 00 (2026) [Group]"
+    collection = preview.find("collection_type")
+    assert collection is not None and collection.value == "single"
+    if publish_rejected:
+        replies["/torrents/73"] = httpx.Response(422, json={"errors": {"rip_type": ["private"], "private-field": ["private"]}})
+    assert await tracker.upload(meta) is not publish_rejected
+    status = meta.tracker_status["ANIMEZ"]
+    assert status["torrent_id"] == 73
+    output = job / "[ANIMEZ].torrent"
+    if publish_rejected:
+        assert "HTTP 422, fields: rip_type" in status["status_message"]
+        assert "private" not in status["status_message"]
+        assert requests[-1].url.path == "/torrents/73"
+        assert not output.exists()
+    else:
+        assert output.read_bytes() == downloaded
+        assert requests[-1].url.path == "/torrents/73/download"
+
+
+async def loaded_nonempty_cookie_jar() -> CookieJar:
+    cookies = httpx.Cookies()
+    cookies.set("fictional_member", "fixture", domain="animez.to")
+    return cookies.jar
+
+
+@pytest.mark.asyncio
+async def test_native_animez_debug_and_profile_scope(native_job: tuple[Meta, Path], monkeypatch: pytest.MonkeyPatch):
+    meta, _ = native_job
+    tracker = AnimeZTracker({"TRACKERS": {"ANIMEZ": {}}})
+
+    async def unexpected_cookies(*args):
+        pytest.fail("Debug mode should not read member cookies")
+
+    monkeypatch.setattr(tracker.cookie_validator, "load_session_cookies", unexpected_cookies)
+    meta.debug = True
+    assert await tracker.validate_credentials(meta)
+    assert await tracker.upload(meta)
+    assert meta.tracker_status["ANIMEZ"]["skip_client_injection"]
+    meta.path = Path("Unreviewed.mkv")
+    with pytest.raises(TrackerRuleError, match="does not match"):
+        tracker.get_additional_checks(meta)
+    assert not await tracker.upload(meta)
