@@ -1087,6 +1087,15 @@ class UploadHelper:
                     logger.error(f"Error: {e}")
                     tracker_rename = None
 
+                if preview is None and tracker_name in unavailable_previews and tracker_rename:
+                    refreshed = await self._payload_preview(tracker_class, tracker_name, meta)
+                    if refreshed is not None:
+                        preview = refreshed
+                        payload_previews[tracker_name] = refreshed
+                        unavailable_previews.remove(tracker_name)
+                        if refreshed.name:
+                            tracker_rename = refreshed.name
+
                 display_name = None
                 if tracker_rename is not None:
                     if isinstance(tracker_rename, dict) and "name" in tracker_rename:

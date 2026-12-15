@@ -12,13 +12,14 @@ import httpx
 import pytest
 from PIL import Image
 
-from src import screenshot_manifest
+from src import screenshot_manifest, webui_events
 from src.exceptions import TrackerRuleError
 from src.meta import Meta
 from src.torrent_manifest import TorrentManifest
 from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZTracker, AnimeZUploadError
 from src.trackers.animez import main, prepare, verify
 from src.trackersetup import http_trackers, tracker_class_map
+from src.uphelper import UploadHelper
 
 INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
 FINAL = {**INFO, b"source": b"fictional", b"entropy": 73}
@@ -583,22 +584,190 @@ def test_member_guide_titles(job: Path, title: str, year: int, metadata: dict[st
 
 @pytest.mark.asyncio
 async def test_animez_confirms_exact_main_title_when_catalog_only_has_romaji(
-    native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
 ):
     _, requests, replies, _ = animez_transport
     del native_catalog["animes"][0]["title_anidb"]
     replies["/search"] = httpx.Response(200, json=native_catalog)
     native_job.unattended = True
     preview = await native_tracker.get_payload_preview(native_job)
-    assert preview.name is None
+    assert preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    provisional = preview.find("provisional_name")
+    assert provisional is not None and provisional.value == "Example - 00 (2026) [Group]"
+    deferred_name = preview.find("name")
+    assert deferred_name is not None and deferred_name.kind == "deferred" and "AniDB" in deferred_name.note
     assert not await native_tracker.upload(native_job)
     assert all(request.method == "GET" for request in requests)
     native_job.answers = {"animez.title": "Verified Main Title (2026)"}
     preview = await native_tracker.get_payload_preview(native_job)
     assert preview.name == "Verified Main Title (2026) - 00 [Group]"
+    assert preview.find("provisional_name") is None
+    confirmed_name = preview.find("name")
+    assert confirmed_name is not None and confirmed_name.kind == "readonly" and confirmed_name.value == preview.name
     assert await native_tracker.upload(native_job)
+    draft = next(req for req in requests if req.url.path == "/torrents")
+    assert f'name="name"\r\n\r\n{preview.name}'.encode() in draft.content
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["name"] == [preview.name]
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+
+
+@pytest.mark.asyncio
+async def test_animez_webui_confirmation_asks_anidb_title_and_matches_submission(
+    job: Path,
+    native_job: Meta,
+    native_tracker: AnimeZTracker,
+    native_catalog: dict[str, Any],
+    animez_transport: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    _, requests, replies, _ = animez_transport
+    del native_catalog["animes"][0]["title_anidb"]
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.trackers = ["ANIMEZ"]
+    native_job.path = str(native_job.path)
+    monkeypatch.setenv(webui_events.GUI_EVENTS_ENV, "1")
+    monkeypatch.setenv(webui_events.GUI_EVENT_NONCE_ENV, "animez-preview-test")
+    monkeypatch.setattr(webui_events, "_current_item", None)
+
+    asked: list[tuple[str, Any]] = []
+
+    def fake_ask_string(prompt: str, default: Any = None) -> str:
+        prompt_id = webui_events.prompt_open("text", prompt, default=default)
+        try:
+            asked.append((prompt, default))
+            return "Verified Main Title (2026)"
+        finally:
+            webui_events.prompt_close(prompt_id)
+
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", fake_ask_string)
+    monkeypatch.setattr("src.uphelper.cli_ui.read_input", lambda: "yes")
+
+    helper = UploadHelper({"DEFAULT": {"sfx_on_prompt": False}, "TRACKERS": {"ANIMEZ": {"announce_url": TEST_ANNOUNCE}}})
+    helper.tracker_class_map = {"ANIMEZ": lambda config: native_tracker}
+
+    assert await helper.get_confirmation(native_job) is True
+    assert asked == [("Confirm the exact AniDB main title for AnimeZ", "Example")]
+
+    prefix = webui_events.event_prefix("animez-preview-test")
+    events = [json.loads(line[len(prefix) :]) for line in capsys.readouterr().out.splitlines() if line.startswith(prefix)]
+    open_events = [event for event in events if event["kind"] == "prompt" and event["action"] == "open"]
+    field_event = next(event for event in open_events if event["context"].get("title") == "AnimeZ AniDB main title")
+    assert field_event["default"] == "Example"
+    assert field_event["context"]["summary"]["Provisional title"] == "Example - 00 (2026) [Group]"
+    confirm_ctx = next(event["context"] for event in open_events if event["context"].get("kind") == "confirm")
+    expected = "Verified Main Title (2026) - 00 [Group]"
+    assert confirm_ctx["release_names"] == {"ANIMEZ": expected}
+    assert confirm_ctx["payloads"][0]["tracker"] == "ANIMEZ"
+    assert confirm_ctx["payloads"][0]["name"] == expected
+    assert "payload_notice" not in confirm_ctx
+    assert all(request.method == "GET" for request in requests)
+
+    assert await native_tracker.upload(native_job)
+    assert len(asked) == 1
+    draft = next(req for req in requests if req.url.path == "/torrents")
+    assert f'name="name"\r\n\r\n{expected}'.encode() in draft.content
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    assert parse_qs(publish.content.decode())["name"] == [expected]
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+
+
+@pytest.mark.asyncio
+async def test_animez_webui_confirmation_shows_provisional_title_when_prompt_declined(
+    native_job: Meta,
+    native_tracker: AnimeZTracker,
+    native_catalog: dict[str, Any],
+    animez_transport: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    _, requests, replies, _ = animez_transport
+    del native_catalog["animes"][0]["title_anidb"]
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.trackers = ["ANIMEZ"]
+    monkeypatch.setenv(webui_events.GUI_EVENTS_ENV, "1")
+    monkeypatch.setenv(webui_events.GUI_EVENT_NONCE_ENV, "animez-declined-test")
+    monkeypatch.setattr(webui_events, "_current_item", None)
+
+    def decline(_prompt: str, default: Any = None) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", decline)
+    monkeypatch.setattr("src.uphelper.cli_ui.read_input", lambda: "no")
+
+    helper = UploadHelper({"DEFAULT": {"sfx_on_prompt": False}, "TRACKERS": {"ANIMEZ": {"announce_url": TEST_ANNOUNCE}}})
+    helper.tracker_class_map = {"ANIMEZ": lambda config: native_tracker}
+
+    assert await helper.get_confirmation(native_job) is False
+    prefix = webui_events.event_prefix("animez-declined-test")
+    events = [json.loads(line[len(prefix) :]) for line in capsys.readouterr().out.splitlines() if line.startswith(prefix)]
+    confirm_ctx = next(event["context"] for event in events if event["kind"] == "prompt" and event["action"] == "open" and event["context"].get("kind") == "confirm")
+    assert confirm_ctx["release_names"] == {"ANIMEZ": "[Provisional] Example - 00 (2026) [Group]"}
+    assert confirm_ctx["payloads"][0]["name"] == "[Provisional] Example - 00 (2026) [Group]"
+    assert "payload_notice" not in confirm_ctx
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_animez_provisional_preview_fallbacks(
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+):
+    _, requests, replies, _ = animez_transport
+    native_job.year = 2026
+    native_job.bit_depth = None  # type: ignore[assignment]
+
+    # Debug mode: visible provisional title with no network requests.
+    native_job.debug = True
+    debug_preview = await native_tracker.get_payload_preview(native_job)
+    assert debug_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    assert not requests
+    native_job.debug = False
+
+    # Missing MAL ID: visible provisional title with no network requests.
+    native_job.mal_id = 0
+    no_mal_preview = await native_tracker.get_payload_preview(native_job)
+    assert no_mal_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    assert not requests
+    native_job.mal_id = 123
+
+    # Catalog lookup failure: visible provisional title and reason in deferred note.
+    replies["/search"] = httpx.Response(200, json={"animes": []})
+    miss_preview = await native_tracker.get_payload_preview(native_job)
+    assert miss_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    miss_name = miss_preview.find("name")
+    assert miss_name is not None and miss_name.kind == "deferred" and "MAL 123" in miss_name.note
+
+    # Ambiguous catalog match while unattended: visible provisional title.
+    native_job.unattended = True
+    ambiguous = {"animes": [native_catalog["animes"][0], {**native_catalog["animes"][0], "id": 43, "title_anidb": "Alternate"}], "torrents": []}
+    replies["/search"] = httpx.Response(200, json=ambiguous)
+    ambiguous_preview = await native_tracker.get_payload_preview(native_job)
+    assert ambiguous_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+
+    # Rule rejection (finished TV single): visible provisional title with rule note.
+    finished = {"animes": [{**native_catalog["animes"][0], "status": "finished"}], "torrents": []}
+    replies["/search"] = httpx.Response(200, json=finished)
+    finished_preview = await native_tracker.get_payload_preview(native_job)
+    assert finished_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    finished_name = finished_preview.find("name")
+    assert finished_name is not None and finished_name.kind == "deferred" and "Finished TV" in finished_name.note
+
+    # Missing MediaInfo file during preview: falls back to meta.mediainfo without hiding the title.
+    (job / "MEDIAINFO_CLEANPATH.txt").unlink()
+    native_job.mediainfo = {
+        "media": {
+            "track": [
+                {"@type": "General", "Format": "Matroska"},
+                {"@type": "Video", "Format": "HEVC", "BitDepth": "10"},
+                {"@type": "Audio", "Format": "AAC"},
+            ]
+        }
+    }
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    no_mi_preview = await native_tracker.get_payload_preview(native_job)
+    assert no_mi_preview.name == "Example - 00 (2026) [Group] [HEVC] [10-bit]"
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
 
 
 @pytest.mark.asyncio

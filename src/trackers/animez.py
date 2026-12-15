@@ -182,12 +182,61 @@ def _language_tags(meta: Meta, text_languages: list[str | None], checks: list[st
     return tags
 
 
-def _media_tags(meta: Meta, report: Path, checks: list[str]) -> list[str]:
-    sections = parse_mediainfo_text(report.read_text(encoding="utf-8-sig"))
+def _mediainfo_sections_from_meta(meta: Meta) -> list[tuple[str, dict[str, str]]]:
+    media = meta.mediainfo.get("media") if isinstance(meta.mediainfo, dict) else None
+    tracks = media.get("track") if isinstance(media, dict) else None
+    if not isinstance(tracks, list):
+        return []
+    sections: list[tuple[str, dict[str, str]]] = []
+    for item in cast(list[Any], tracks):
+        if not isinstance(item, dict):
+            continue
+        track = cast(dict[str, Any], item)
+        kind = str(track.get("@type") or "").strip().lower()
+        if not kind:
+            continue
+        fields: dict[str, str] = {}
+        for source, target in (
+            ("Format", "format"),
+            ("Format_Version", "format version"),
+            ("Format_Profile", "format profile"),
+            ("BitDepth", "bit depth"),
+            ("BitRate", "bit rate"),
+            ("HDR_Format", "hdr format"),
+            ("Language", "language"),
+        ):
+            value = track.get(source)
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                fields[target] = str(value).strip()
+        sections.append((kind, fields))
+    return sections
+
+
+def _media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_report: bool = True) -> list[str]:
+    if report is not None and (require_report or report.is_file()):
+        sections = parse_mediainfo_text(report.read_text(encoding="utf-8-sig"))
+    else:
+        sections = _mediainfo_sections_from_meta(meta)
     videos = [fields for kind, fields in sections if kind == "video"]
     tracks = [fields for kind, fields in sections if kind == "audio"]
     if not videos or not tracks or not any(kind == "general" for kind, _ in sections):
-        raise ValueError("Expected English MediaInfo with General, Video and Audio sections")
+        if require_report:
+            raise ValueError("Expected English MediaInfo with General, Video and Audio sections")
+        video = videos[0] if videos else {}
+        tags = _language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
+        raw_codec = video.get("format") or meta.video_codec or meta.video_encode or ""
+        codec = codec_from_text(raw_codec)
+        depth = re.sub(r"[\s-]*bits?$", "", str(video.get("bit depth") or meta.bit_depth or "").lower())
+        hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
+        if "HDR10+" in hdr:
+            tags.append("HDR10+")
+        elif "HDR10" in hdr:
+            tags.append("HDR10")
+        if codec == H265:
+            tags.append("HEVC")
+        if depth == "10":
+            tags.append("10-bit")
+        return tags
     video = videos[0]
     raw_codec = video.get("format") or meta.video_codec or meta.video_encode
     if raw_codec == "MPEG Video" and "2" in video.get("format version", ""):
@@ -202,7 +251,7 @@ def _media_tags(meta: Meta, report: Path, checks: list[str]) -> list[str]:
                 raise ValueError("Expected original BluRay video or an MPEG-2 HDTV recording")
     elif codec not in {H264, H265}:
         raise ValueError("Unsupported AnimeZ video codec")
-    depth = re.sub(r"[\s-]*bits?$", "", str(video.get("bit depth") or meta.bit_depth).lower())
+    depth = re.sub(r"[\s-]*bits?$", "", str(video.get("bit depth") or meta.bit_depth or "").lower())
     if depth in {"", "0"}:
         checks.append("Confirm 8-bit or 10-bit video.")
     elif depth not in {"8", "10"}:
@@ -249,7 +298,7 @@ class AnimeZTitle:
 
 def review_title(
     meta: Meta,
-    report: Path,
+    report: Path | None,
     *,
     title: str,
     year: int,
@@ -259,6 +308,7 @@ def review_title(
     airing: str | None = None,
     specials: bool = False,
     extras: bool = False,
+    require_report: bool = True,
 ) -> AnimeZTitle:
     """Build the same title for the app preview and for submission."""
     checks = [
@@ -299,9 +349,9 @@ def review_title(
             expected_files = end - start + 1
             coverage = f"{start:02d}-{end:02d}"
             if not complete and meta.season and not has_year and not re.search(r"\bSeason\s+\d+\b", name, re.I):
-                season = int(str(meta.season).upper().removeprefix("S"))
-                if season != 1:
-                    name += f" (Season {season:02d})"
+                season_match = re.fullmatch(r"S?(\d+)", str(meta.season).strip(), re.I)
+                if season_match and int(season_match[1]) != 1:
+                    name += f" (Season {int(season_match[1]):02d})"
             checks.append("Verify all episodes in the season, cour or entire entry, or all available episodes for an ongoing catch-up.")
         else:
             coverage = f"{start:02d}"
@@ -322,7 +372,7 @@ def review_title(
         name += " + Extras"
     if not has_year:
         name += f" ({year})"
-    tags = _media_tags(meta, report, checks)
+    tags = _media_tags(meta, report, checks, require_report=require_report)
     if group:
         name += f" [{group}]"
     name += "".join(f" [{tag}]" for tag in tags)
