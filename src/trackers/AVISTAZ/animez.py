@@ -21,7 +21,7 @@ from src.exceptions import TrackerRuleError
 from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer
 from src.meta import Meta
 from src.slot_rules.profile import language_code
-from src.trackers.animez import FORMATS, MAX_TORRENT, RESOLUTIONS, VIDEO_EXTENSIONS, _media_tags, make_candidate, prepare, review_title, verify_candidate
+from src.trackers.animez import FORMATS, MAX_TORRENT, RESOLUTIONS, VIDEO_EXTENSIONS, _media_tags, _screens, make_candidate, prepare, review_title, verify_candidate
 
 ORIGIN = "https://animez.to"
 PROVISIONAL_PREFIX = "[Provisional] "
@@ -280,6 +280,7 @@ class AnimeZ:
         meta: Meta | None = None,
         form: AnimeZUploadForm | None = None,
         resolve_fields: Callable[[AnimeZUploadForm], Awaitable[AnimeZFormValues]] | None = None,
+        always_resolve_fields: bool = False,
     ) -> AnimeZUpload:
         """Submit a reviewed job once and save its verified site torrent."""
         if not all(value.strip() for value in (fields.resolution, fields.rip_type, fields.collection_type)):
@@ -314,7 +315,7 @@ class AnimeZ:
         if resolve_fields is not None:
             editor = await self._edit_form(torrent_id, form)
             token = editor.token
-            if editor.options != form.options:
+            if editor.options != form.options or always_resolve_fields:
                 try:
                     fields = await resolve_fields(editor)
                 except AnimeZUploadError as error:
@@ -628,7 +629,13 @@ async def _select_wire(meta: Meta, key: str, label: str, suggested: str, options
     return answer.strip()
 
 
-async def _language_ids(meta: Meta, form: AnimeZUploadForm, *, subtitle: bool) -> tuple[int, ...]:
+async def _language_ids(
+    meta: Meta,
+    form: AnimeZUploadForm,
+    *,
+    subtitle: bool,
+    defer_if_missing_options: bool = False,
+) -> tuple[tuple[int, ...], bool]:
     name = "subtitles" if subtitle else "languages"
     label = "subtitle languages" if subtitle else "audio languages"
     options = form.options.get(name) or (form.options.get("subtitle_languages") if subtitle else form.options.get("audio_languages")) or {}
@@ -641,10 +648,12 @@ async def _language_ids(meta: Meta, form: AnimeZUploadForm, *, subtitle: bool) -
     if subtitle and meta.hardcoded_subs and meta.hardcoded_subs_language:
         languages.append(meta.hardcoded_subs_language)
     if subtitle and not languages and source is not None and not meta.hardcoded_subs:
-        return ()
+        return (), False
     ids = [codes.get(language_code(value) or "") for value in languages]
     if ids and all(ids):
-        return tuple(dict.fromkeys(_number(value) for value in ids))
+        return tuple(dict.fromkeys(_number(value) for value in ids)), False
+    if subtitle and defer_if_missing_options and not options:
+        return (), True
     options = {value: title for value, title in options.items() if _number(value) > 0}
     if not options:
         options = {"2": "Afar", "45": "English", "80": "Japanese"}
@@ -664,7 +673,18 @@ async def _language_ids(meta: Meta, form: AnimeZUploadForm, *, subtitle: bool) -
     values = cast(list[str], answer)
     if (not values and not subtitle) or any(_number(value) <= 0 for value in values):
         raise AnimeZUploadError(f"AnimeZ needs valid {label} before upload")
-    return tuple(dict.fromkeys(_number(value) for value in values))
+    return tuple(dict.fromkeys(_number(value) for value in values)), False
+
+
+def _video_source(meta: Meta) -> Path | None:
+    candidates: list[Any] = [meta.video, meta.path, *(meta.filelist or [])]
+    for item in candidates:
+        if not item:
+            continue
+        path = Path(str(item))
+        if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+            return path
+    return None
 
 
 class AnimeZTracker:
@@ -682,6 +702,7 @@ class AnimeZTracker:
     banned_groups: tuple[str, ...] = ()
 
     def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
         self.settings: dict[str, Any] = config.get("TRACKERS", {}).get(self.tracker, {})
         self.cookie_validator = CookieValidator(config)
         self._preview_prompted = False
@@ -998,7 +1019,48 @@ class AnimeZTracker:
             selection = _selection_for(meta, record, title, value)
         return selection
 
-    async def _fields(self, meta: Meta, selection: AnimeZSelection, form: AnimeZUploadForm) -> AnimeZFormValues:
+    async def _capture_screenshots(self, video: Path, meta: Meta, count: int) -> None:
+        from src.takescreens import TakeScreens
+
+        await TakeScreens(self.config).screenshots(
+            str(video),
+            video.name,
+            meta.uuid,
+            meta.base_dir,
+            meta,
+            num_screens=count,
+            force_screenshots=True,
+            cleanup_after_capture=False,
+            capture_group="main",
+        )
+
+    async def _ensure_screenshots(self, job: Path, meta: Meta) -> None:
+        try:
+            _screens(job, meta)
+            return
+        except ValueError as error:
+            if "six distinct" not in str(error).lower():
+                raise
+        if meta.is_disc:
+            return
+        video = _video_source(meta)
+        if video is None:
+            return
+        from src import screenshot_manifest
+
+        existing = len(screenshot_manifest.files(job.parent.parent, job.name, "main"))
+        missing = max(1, 6 - existing)
+        logger.info(f"ANIMEZ: Capturing {missing} additional full-size screenshot(s) to meet AnimeZ's 6-screenshot minimum.")
+        await self._capture_screenshots(video, meta, missing)
+
+    async def _fields(
+        self,
+        meta: Meta,
+        selection: AnimeZSelection,
+        form: AnimeZUploadForm,
+        *,
+        defer_missing_subtitles: bool = False,
+    ) -> tuple[AnimeZFormValues, bool]:
         collection = "complete" if selection.get("complete") or selection["format_name"] == "MOVIE" else "batch" if meta.tv_pack else "single"
         resolution = await _select_wire(meta, "animez.resolution", "resolution", meta.resolution, form.options.get("resolution", {}))
         rip = await _select_wire(meta, "animez.rip_type", "rip type", _rip_type(meta), form.options.get("rip_type", {}))
@@ -1008,19 +1070,24 @@ class AnimeZTracker:
         group = (meta.tag or "").removeprefix("-").strip()
         description = "\n\n".join(text for text in (notes, f"Release group: {group}" if group else "") if text)
         coverage = re.fullmatch(r"E?(\d+)(?:-E?(\d+))?", selection.get("episodes") or "", re.I)
-        return AnimeZFormValues(
-            resolution=resolution,
-            rip_type=rip,
-            collection_type=collection_value,
-            languages=await _language_ids(meta, form, subtitle=False),
-            subtitles=await _language_ids(meta, form, subtitle=True),
-            description=description,
-            anonymous=bool(meta.anon or self.settings.get("anon", False)),
-            episode_start=int(coverage[1]) if coverage else None,
-            episode_end=int(coverage[2]) if coverage and coverage[2] else None,
-            format_value=format_value,
-            languages_key="audio_languages[]" if "audio_languages" in form.options and "languages" not in form.options else "languages[]",
-            subtitles_key="subtitle_languages[]" if "subtitle_languages" in form.options and "subtitles" not in form.options else "subtitles[]",
+        languages, _ = await _language_ids(meta, form, subtitle=False)
+        subtitles, subtitles_deferred = await _language_ids(meta, form, subtitle=True, defer_if_missing_options=defer_missing_subtitles)
+        return (
+            AnimeZFormValues(
+                resolution=resolution,
+                rip_type=rip,
+                collection_type=collection_value,
+                languages=languages,
+                subtitles=subtitles,
+                description=description,
+                anonymous=bool(meta.anon or self.settings.get("anon", False)),
+                episode_start=int(coverage[1]) if coverage else None,
+                episode_end=int(coverage[2]) if coverage and coverage[2] else None,
+                format_value=format_value,
+                languages_key="audio_languages[]" if "audio_languages" in form.options and "languages" not in form.options else "languages[]",
+                subtitles_key="subtitle_languages[]" if "subtitle_languages" in form.options and "subtitles" not in form.options else "subtitles[]",
+            ),
+            subtitles_deferred,
         )
 
     async def upload(self, meta: Meta) -> bool:
@@ -1040,10 +1107,24 @@ class AnimeZTracker:
             async with self._session(await self._member_cookies(meta)) as session:
                 client = AnimeZ(session)
                 selection = await self._selection(client, meta)
+                await self._ensure_screenshots(job, meta)
+                prepare(job, **selection, meta=meta)
                 form = await client.upload_form()
-                fields = await self._fields(meta, selection, form)
+                fields, subtitles_deferred = await self._fields(meta, selection, form, defer_missing_subtitles=True)
+
+                async def resolve_editor_fields(editor: AnimeZUploadForm) -> AnimeZFormValues:
+                    resolved, _ = await self._fields(meta, selection, editor, defer_missing_subtitles=False)
+                    return resolved
+
                 result = await client.upload(
-                    job, selection, fields, announce=announce, meta=meta, form=form, resolve_fields=lambda editor: self._fields(meta, selection, editor)
+                    job,
+                    selection,
+                    fields,
+                    announce=announce,
+                    meta=meta,
+                    form=form,
+                    resolve_fields=resolve_editor_fields,
+                    always_resolve_fields=subtitles_deferred,
                 )
         except AnimeZUploadError as error:
             if error.torrent_id is not None:

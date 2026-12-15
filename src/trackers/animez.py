@@ -129,22 +129,58 @@ def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str 
     return digest
 
 
+def _validate_screen(path: Path, directory: Path, meta: Meta) -> bytes:
+    if path.resolve().parent != directory or path.stat().st_size >= 20_000_000:
+        raise ValueError("Invalid screenshot location or file size")
+    with Image.open(path) as image:
+        if image.format not in {"JPEG", "PNG"} or image.size != (meta.video_width, meta.video_height):
+            raise ValueError("Expected a PNG or JPEG matching the video dimensions")
+        return hashlib.sha256(image.convert("RGB").tobytes()).digest()
+
+
+def _pack_episode_screens(job: Path) -> list[Path]:
+    grouped: dict[int, list[Path]] = {}
+    for path, entry in screenshot_manifest.entries(job.parent.parent, job.name):
+        group = entry.get("group")
+        if not isinstance(group, str):
+            continue
+        match = re.fullmatch(r"FILE_(\d+)", group)
+        if match:
+            grouped.setdefault(int(match[1]), []).append(path)
+    if not grouped:
+        return []
+    ordered = [grouped[index] for index in sorted(grouped)]
+    interleaved: list[Path] = []
+    max_depth = max(len(paths) for paths in ordered)
+    for slot in range(max_depth):
+        for paths in ordered:
+            if slot < len(paths):
+                interleaved.append(paths[slot])
+    return interleaved
+
+
 def _screens(job: Path, meta: Meta) -> list[str]:
     directory = (job / "screenshots").resolve(strict=True)
     selected: list[str] = []
     seen: set[bytes] = set()
     for path in screenshot_manifest.files(job.parent.parent, job.name, "main"):
-        if path.resolve().parent != directory or path.stat().st_size >= 20_000_000:
-            raise ValueError("Invalid screenshot location or file size")
-        with Image.open(path) as image:
-            if image.format not in {"JPEG", "PNG"} or image.size != (meta.video_width, meta.video_height):
-                raise ValueError("Expected a PNG or JPEG matching the video dimensions")
-            digest = hashlib.sha256(image.convert("RGB").tobytes()).digest()
+        digest = _validate_screen(path, directory, meta)
         if digest not in seen:
             selected.append(path.name)
             seen.add(digest)
         if len(selected) == 9:
             break
+    if meta.tv_pack and len(selected) < 6:
+        for path in _pack_episode_screens(job):
+            try:
+                digest = _validate_screen(path, directory, meta)
+            except (OSError, ValueError):
+                continue
+            if digest not in seen:
+                selected.append(path.name)
+                seen.add(digest)
+            if len(selected) == 6:
+                break
     if len(selected) < 6:
         raise ValueError("Need six distinct full-size main screenshots")
     return selected

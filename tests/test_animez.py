@@ -793,3 +793,116 @@ async def test_animez_complete_pack_title_and_form_agree(
     values = parse_qs(publish.content.decode())
     assert values["name"] == [preview.name]
     assert values["collection_type"] == ["complete"]
+
+
+@pytest.mark.asyncio
+async def test_animez_pack_uses_episode_screenshots_when_main_has_fewer_than_six(
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+):
+    _, requests, replies, _ = animez_transport
+    native_job.tv_pack = True
+    native_job.episode = "E01-E02"
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    info = {key: value for key, value in INFO.items() if key != b"length"}
+    info[b"name"] = b"Example"
+    info[b"files"] = [{b"path": [b"01.mkv"], b"length": 6}, {b"path": [b"02.mkv"], b"length": 6}]
+    write(job / "BASE.torrent", info)
+    replies["/torrents/73/download"] = httpx.Response(
+        200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
+    )
+
+    # Reduce main group to 4 distinct PNGs and add FILE_1, FILE_2, and an unrelated group.
+    state = job.parent.parent
+    screenshot_manifest.clear_group(state, job.name, "main")
+    screens = job / "screenshots"
+
+    def add_group(group: str, colors: list[tuple[int, int, int]]) -> list[Path]:
+        paths = []
+        for idx, color in enumerate(colors):
+            path = screens / f"{group}-{idx}.png"
+            Image.new("RGB", (32, 16), color).save(path)
+            paths.append(path)
+        return screenshot_manifest.register(state, job.name, paths, group)
+
+    main_files = add_group("main", [(i, 1, 0) for i in range(4)])
+    file1 = add_group("FILE_1", [(10, 2, 0), (11, 2, 0)])
+    file2 = add_group("FILE_2", [(20, 3, 0), (21, 3, 0)])
+    ignored = add_group("comparison", [(30, 4, 0), (31, 4, 0)])
+
+    assert await native_tracker.upload(native_job)
+    uploaded_names = [
+        req.content.split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
+        for req in requests
+        if req.url.path == "/torrents/73/screenshots"
+    ]
+    assert len(uploaded_names) == 6
+    assert uploaded_names[:4] == [path.name for path in main_files]
+    assert uploaded_names[4:] == [file1[0].name, file2[0].name]
+    assert all(path.name not in uploaded_names for path in ignored)
+
+
+@pytest.mark.asyncio
+async def test_animez_non_pack_tops_up_screenshots_and_validates_before_field_prompts(
+    job: Path,
+    native_job: Meta,
+    native_tracker: AnimeZTracker,
+    native_catalog: dict[str, Any],
+    animez_transport: Any,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.subtitle_languages = ["English", "Arabic", "German"]
+    state = job.parent.parent
+    screenshot_manifest.clear_group(state, job.name, "main")
+    screens = job / "screenshots"
+    initial = []
+    for i in range(4):
+        path = screens / f"short-{i}.png"
+        Image.new("RGB", (32, 16), (i, 5, 0)).save(path)
+        initial.append(path)
+    screenshot_manifest.register(state, job.name, initial, "main")
+
+    # Without a video file to capture from, upload fails before loading /upload or prompting for subtitles.
+    def fail_ask(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("should not prompt for fields when local screenshots are insufficient")
+
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", fail_ask)
+    assert not await native_tracker.upload(native_job)
+    assert "six distinct" in native_job.tracker_status["ANIMEZ"]["status_message"].lower()
+    assert [(req.method, req.url.path) for req in requests] == [("GET", "/search")]
+
+    # With a local video file and edit-form subtitle options, AnimeZ tops up 2 screenshots and resolves all subtitles without prompting.
+    video_file = state / "Example.mkv"
+    video_file.write_bytes(b"video")
+    native_job.video = str(video_file)
+    captured_counts: list[int] = []
+
+    async def fake_capture(video: Path, meta: Meta, count: int) -> None:
+        assert video == video_file
+        captured_counts.append(count)
+        extra = []
+        for i in range(count):
+            path = screens / f"topup-{i}.png"
+            Image.new("RGB", (32, 16), (100 + i, 5, 0)).save(path)
+            extra.append(path)
+        screenshot_manifest.register(state, job.name, extra, "main")
+
+    monkeypatch.setattr(native_tracker, "_capture_screenshots", fake_capture)
+    replies["/torrents/73/edit"] = httpx.Response(
+        200,
+        text="""
+        <form action="/torrents/73">
+          <input name="_token" value="editor-token">
+          <select name="subtitles[]">
+            <option value="5">Arabic</option>
+            <option value="45">English</option>
+            <option value="52">German</option>
+          </select>
+        </form>""",
+    )
+    assert await native_tracker.upload(native_job)
+    assert captured_counts == [2]
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    assert parse_qs(publish.content.decode())["subtitles[]"] == ["45", "5", "52"]
