@@ -18,10 +18,10 @@ from src.console import logger
 from src.cookie_auth import CookieValidator
 from src.dupe_checking import DupeEntry
 from src.exceptions import TrackerRuleError
-from src.manual_input import Question, ask, choices_from
+from src.manual_input import Question, ask, choices_from, parse_answer
 from src.meta import Meta
 from src.slot_rules.profile import language_code
-from src.trackers.animez import FORMATS, MAX_TORRENT, RESOLUTIONS, VIDEO_EXTENSIONS, make_candidate, prepare, verify_candidate
+from src.trackers.animez import FORMATS, MAX_TORRENT, RESOLUTIONS, VIDEO_EXTENSIONS, make_candidate, prepare, review_title, verify_candidate
 
 ORIGIN = "https://animez.to"
 LANGUAGE_IDS = {"aa": "2", "en": "45", "ja": "80"}
@@ -71,6 +71,8 @@ class AnimeZRecord:
     year: int
     format_name: str
     airing: str | None
+    main_title: str
+    episode_count: int
 
 
 @dataclass(frozen=True)
@@ -353,14 +355,16 @@ def _record(item: dict[str, Any], meta: Meta) -> AnimeZRecord | None:
     external = cast(dict[str, Any], ids) if isinstance(ids, dict) else {}
     mal_id = _number(external.get("mal") or external.get("myanimelist") or item.get("mal_id"))
     anime_id = _number(item.get("id"))
-    title = str(item.get("title_anidb") or item.get("anidb_title") or item.get("title_romaji") or item.get("title") or "").strip()
+    main_title = str(item.get("title_anidb") or item.get("anidb_title") or "").strip()
+    title = str(item.get("title_romaji") or item.get("title") or main_title).strip()
     year = _number(item.get("year")) or _number(meta.year)
     format_name = str(item.get("format") or "").strip().upper().replace(" ", "_")
     if mal_id != meta.mal_id or anime_id <= 0 or not title or not 1000 <= year <= 9999 or format_name not in FORMATS:
         return None
     status = str(item.get("status") or "").strip().casefold()
     airing = {"airing": "ongoing", "releasing": "ongoing", "ongoing": "ongoing", "finished": "finished", "completed": "finished"}.get(status)
-    return AnimeZRecord(anime_id, title, year, format_name, airing)
+    episode_count = _number(item.get("episode_count") or item.get("episodes"))
+    return AnimeZRecord(anime_id, title, year, format_name, airing, main_title, episode_count)
 
 
 def _normalized(value: str) -> str:
@@ -410,6 +414,42 @@ def _episode_coverage(meta: Meta) -> str:
     if len(seasons) > 1 or len(numbers) < 2 or max(numbers) - min(numbers) + 1 != len(numbers):
         return ""
     return f"{min(numbers):02d}-{max(numbers):02d}"
+
+
+def _answer(meta: Meta, key: str) -> Any:
+    return meta.answers.get(key, meta.manual_answers.get(key))
+
+
+def _main_title(meta: Meta, record: AnimeZRecord) -> str:
+    title = _answer(meta, "animez.title")
+    return title.strip() if isinstance(title, str) and title.strip() else record.main_title
+
+
+def _flag(meta: Meta, key: str) -> bool:
+    answer = _answer(meta, key)
+    if isinstance(answer, str):
+        answer, _ = parse_answer(Question(key, "confirm", ""), answer)
+    return answer is True
+
+
+def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str) -> AnimeZSelection:
+    complete = record.format_name == "MOVIE"
+    if record.airing == "finished" and record.episode_count:
+        whole_pack = re.fullmatch(r"E?0*1-E?0*([1-9]\d*)", coverage, re.I)
+        complete |= bool(meta.tv_pack and whole_pack and int(whole_pack[1]) == record.episode_count)
+        complete |= record.episode_count == 1 and not meta.tv_pack and (not coverage or bool(re.fullmatch(r"E?0*1", coverage, re.I)))
+    return {
+        "anime_id": record.id,
+        "mal_id": meta.mal_id,
+        "title": title,
+        "year": record.year,
+        "format_name": record.format_name,
+        "episodes": coverage or None,
+        "airing": record.airing,
+        "complete": complete,
+        "specials": _flag(meta, "animez.specials"),
+        "extras": _flag(meta, "animez.extras"),
+    }
 
 
 async def _select_wire(meta: Meta, key: str, label: str, suggested: str, options: dict[str, str]) -> str:
@@ -553,15 +593,51 @@ class AnimeZTracker:
             )
         return results
 
-    async def get_name(self, meta: Meta) -> str:
-        return meta.name
+    async def get_name(self, meta: Meta) -> str | None:
+        if meta.debug or meta.mal_id <= 0:
+            return None
+        try:
+            async with self._session(await self._member_cookies(meta)) as session:
+                records, _ = await self._catalog(AnimeZ(session), meta)
+            if len(records) == 1:
+                record = records[0]
+            else:
+                known_id = _number(_answer(meta, "animez.entry"))
+                matched = next((item for item in records if item.id == known_id), None)
+                if matched is None:
+                    return None
+                record = matched
+            title = _main_title(meta, record)
+            if not title:
+                return None
+            coverage = "" if record.format_name == "MOVIE" else _episode_coverage(meta)
+            selection = _selection_for(meta, record, title, coverage)
+            report = Path(meta.base_dir) / "tmp" / meta.uuid / "MEDIAINFO_CLEANPATH.txt"
+            return review_title(
+                meta,
+                report,
+                title=title,
+                year=record.year,
+                format_name=record.format_name,
+                episodes=selection.get("episodes"),
+                airing=record.airing,
+                complete=selection.get("complete", False),
+                specials=selection.get("specials", False),
+                extras=selection.get("extras", False),
+            ).name
+        except AnimeZUploadError, OSError, ValueError:
+            return None
 
     async def get_payload_preview(self, meta: Meta) -> payload_preview.TrackerPreview:
+        name = await self.get_name(meta)
+        deferred = {"anime_id": "Matched to the AnimeZ catalog by MyAnimeList ID before upload."}
+        if name is None:
+            deferred["name"] = "The AnimeZ title is prepared after the AniDB main title and episode coverage are resolved."
         return payload_preview.describe(
             self.tracker,
             {"resolution": meta.resolution, "rip_type": _rip_type(meta), "audio": meta.audio_languages, "subtitles": meta.subtitle_languages},
-            name=meta.name,
-            deferred={"anime_id": "Matched to the AnimeZ catalog by MyAnimeList ID before upload."},
+            name=name,
+            deferred=deferred,
         )
 
     async def validate_credentials(self, meta: Meta) -> bool:
@@ -589,28 +665,27 @@ class AnimeZTracker:
             if chosen is None:
                 raise AnimeZUploadError("Select the matching AnimeZ catalog entry before uploading")
             record = chosen
-        selection: AnimeZSelection = {
-            "anime_id": record.id,
-            "mal_id": meta.mal_id,
-            "title": record.title,
-            "year": record.year,
-            "format_name": record.format_name,
-            "airing": record.airing,
-        }
-        if record.format_name == "MOVIE":
-            return selection
-        coverage = _episode_coverage(meta)
-        if not coverage:
+        title = _main_title(meta, record)
+        if not title:
+            value = await ask(
+                meta,
+                Question("animez.title", "text", "Confirm the exact AniDB main title for AnimeZ", default=record.title, tracker=self.tracker),
+            )
+            if not isinstance(value, str) or not value.strip():
+                raise AnimeZUploadError("AnimeZ requires the AniDB main title before uploading")
+            title = value.strip()
+        coverage = "" if record.format_name == "MOVIE" else _episode_coverage(meta)
+        selection = _selection_for(meta, record, title, coverage)
+        if not coverage and not selection.get("complete"):
             kind = "episode range, e.g. 01-12" if meta.tv_pack else "episode number"
             value = await ask(meta, Question("animez.episodes", "text", f"Enter the AnimeZ {kind}", tracker=self.tracker))
             if not isinstance(value, str) or not value.strip():
                 raise AnimeZUploadError("AnimeZ needs the release's episode coverage")
-            coverage = value.strip()
-        selection["episodes"] = coverage
+            selection = _selection_for(meta, record, title, value.strip())
         return selection
 
     async def _fields(self, meta: Meta, selection: AnimeZSelection, form: AnimeZUploadForm) -> AnimeZFormValues:
-        collection = "complete" if selection["format_name"] == "MOVIE" else "batch" if meta.tv_pack else "single"
+        collection = "complete" if selection.get("complete") or selection["format_name"] == "MOVIE" else "batch" if meta.tv_pack else "single"
         resolution = await _select_wire(meta, "animez.resolution", "resolution", meta.resolution, form.options.get("resolution", {}))
         rip = await _select_wire(meta, "animez.rip_type", "rip type", _rip_type(meta), form.options.get("rip_type", {}))
         collection_value = await _select_wire(meta, "animez.collection", "collection type", collection, form.options.get("collection_type", {}))

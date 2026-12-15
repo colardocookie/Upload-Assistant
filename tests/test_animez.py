@@ -110,6 +110,7 @@ def job(tmp_path: Path) -> Path:
                 "video_height": 16,
                 "tag": "-Group",
                 "audio_languages": ["Japanese"],
+                "subtitle_languages": None,
             }
         )
     )
@@ -177,7 +178,7 @@ def test_cli_preview(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.
     monkeypatch.setattr(sys, "argv", argv)
     main()
     result = json.loads(capsys.readouterr().out)
-    assert result["name"] == "Example (2026) (Season 02) - 01-06 [Group]"
+    assert result["name"] == "Example (2026) - 01-06 [Group]"
     assert result["base"] == "BASE.torrent"
     monkeypatch.setattr(sys, "argv", [*argv, "--episodes", "01-08"])
     with pytest.raises(SystemExit) as error:
@@ -226,7 +227,7 @@ def test_collection_labels_and_title(job: Path):
         (["English"], [], "English Dubbed"),
         (["Japanese"], ["French"], "RAW"),
         (["Japanese"], ["English"], ""),
-        (["Japanese"], [], ""),
+        (["Japanese"], [], "RAW"),
     ],
 )
 def test_anime_language_tags(job: Path, audio: list[str], subs: list[str], tag: str):
@@ -446,7 +447,7 @@ def native_job(job: Path) -> Meta:
 @pytest.fixture
 def native_catalog() -> dict[str, Any]:
     return {
-        "animes": [{"id": 42, "external_ids": {"mal": 123}, "title_romaji": "Example", "year": 2026, "format": "TV", "status": "releasing"}],
+        "animes": [{"id": 42, "external_ids": {"mal": 123}, "title_romaji": "Example", "title_anidb": "Example", "year": 2026, "format": "TV", "status": "releasing"}],
         "torrents": [{"id": 99, "anime": {"id": 51}, "title": "Other Show"}, {"id": 100, "anime": {"id": 42}, "name": "Example - 3", "file_size": 512}],
     }
 
@@ -495,7 +496,7 @@ async def test_native_animez_dispatcher(
     assert await native_tracker.search_existing(native_job) == [{"id": 100, "name": "Example - 3", "size": 512, "link": "https://animez.to/torrents/100"}]
     assert requests[-1].url.params.get("type") == "anime"
     preview = await native_tracker.get_payload_preview(native_job)
-    assert preview.name == "Example E00"
+    assert preview.name == "Example - 00 (2026) [Group]"
     rip = preview.find("rip_type")
     assert rip is not None and rip.value == "WEB-DL"
     if publish_rejected:
@@ -506,6 +507,7 @@ async def test_native_animez_dispatcher(
     output = job / "[ANIMEZ].torrent"
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     values = parse_qs(publish.content.decode())
+    assert values["name"] == [preview.name]
     assert values["rip_type"] == ["21"]
     assert values["collection_type"] == ["10"]
     assert values["languages[]"] == ["101"]
@@ -556,3 +558,69 @@ async def test_native_animez_asks_for_ambiguous_catalog_match(
     assert await native_tracker.upload(native_job)
     draft = next(req for req in requests if req.url.path == "/torrents")
     assert b'name="anime_id"\r\n\r\n43' in draft.content
+
+@pytest.mark.parametrize(
+    ("title", "year", "metadata", "options", "expected"),
+    [
+        ("Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen", 2026, {"episode": "E09", "tag": "-SubsPlease"}, {},
+         "Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen - 09 (2026) [SubsPlease]"),
+        ("Vigilante: Boku no Hero Academia Illegals (2026)", 2026, {"episode": "E01", "tag": "-SubsPlease"}, {},
+         "Vigilante: Boku no Hero Academia Illegals (2026) - 01 [SubsPlease]"),
+        ("Meitantei Conan", 1996, {"episode": "E1148-E1186", "tv_pack": True, "season": 33, "tag": "-SubsPlease"}, {},
+         "Meitantei Conan (Season 33) - 1148-1186 (1996) [SubsPlease]"),
+        ("Sousou no Frieren (2026)", 2026, {"episode": "E01-E05", "tv_pack": True, "season": 2, "tag": "--ZR-", "audio_languages": ["Japanese", "English"]}, {},
+         "Sousou no Frieren (2026) - 01-05 [-ZR-] [Dual Audio]"),
+        ("Crayon Shin-chan", 1992, {"episode": "E01-E57", "tv_pack": True, "season": 1, "tag": "-BuriBuri", "bit_depth": 10}, {"specials": True},
+         "Crayon Shin-chan - 01-57 + Specials (1992) [BuriBuri] [10-bit]"),
+        ("Cowboy Bebop", 1998, {"episode": "E01-E26", "tv_pack": True, "season": 1, "tag": "--ZR-", "type": "REMUX", "audio_languages": ["Japanese", "English"]},
+         {"complete": True, "extras": True}, "Cowboy Bebop + Extras (1998) [-ZR-] [Dual Audio]"),
+    ],
+)
+def test_member_guide_titles(job: Path, title: str, year: int, metadata: dict[str, Any], options: dict[str, Any], expected: str):
+    update(job, original_language="ja", subtitle_languages=["English"], **metadata)
+    assert prepare(job, **{**RECORD, "title": title, "year": year, **options})["name"] == expected
+
+
+@pytest.mark.asyncio
+async def test_animez_confirms_exact_main_title_when_catalog_only_has_romaji(
+    native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+):
+    _, requests, replies, _ = animez_transport
+    del native_catalog["animes"][0]["title_anidb"]
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.unattended = True
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name is None
+    assert not await native_tracker.upload(native_job)
+    assert all(request.method == "GET" for request in requests)
+    native_job.answers = {"animez.title": "Verified Main Title (2026)"}
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Verified Main Title (2026) - 00 [Group]"
+    assert await native_tracker.upload(native_job)
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    assert parse_qs(publish.content.decode())["name"] == [preview.name]
+
+
+@pytest.mark.asyncio
+async def test_animez_complete_pack_title_and_form_agree(
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+):
+    _, requests, replies, _ = animez_transport
+    native_job.tv_pack = True
+    native_job.episode = "E01-E02"
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    info = {key: value for key, value in INFO.items() if key != b"length"}
+    info[b"name"] = b"Example"
+    info[b"files"] = [{b"path": [b"01.mkv"], b"length": 6}, {b"path": [b"02.mkv"], b"length": 6}]
+    write(job / "BASE.torrent", info)
+    replies["/torrents/73/download"] = httpx.Response(
+        200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
+    )
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Example (2026) [Group]"
+    assert await native_tracker.upload(native_job)
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    values = parse_qs(publish.content.decode())
+    assert values["name"] == [preview.name]
+    assert values["collection_type"] == ["complete"]

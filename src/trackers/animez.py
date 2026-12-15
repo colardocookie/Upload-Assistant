@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -149,13 +150,13 @@ def _screens(job: Path, meta: Meta) -> list[str]:
     return selected
 
 
-def _language_tags(meta: Meta, checks: list[str]) -> list[str]:
+def _language_tags(meta: Meta, text_languages: list[str | None], checks: list[str]) -> list[str]:
     def codes(values: list[str] | str | None) -> set[str | None]:
         items = [values] if isinstance(values, str) else values or []
         return {language_code(part.strip()) for item in items for part in item.split(",")}
 
     audio = codes(meta.audio_languages)
-    subs = codes(meta.subtitle_languages)
+    subs = codes(meta.subtitle_languages) | {language_code(value) for value in text_languages}
     if meta.hardcoded_subs:
         subs.add(language_code(meta.hardcoded_subs_language))
         checks.append("Confirm hardsub eligibility and show hardsubs in screenshots.")
@@ -165,10 +166,7 @@ def _language_tags(meta: Meta, checks: list[str]) -> list[str]:
         checks.append("Confirm unidentified audio languages before choosing tags.")
         return tags
     if audio == {"en"}:
-        if original and original != "en":
-            tags.append("English Dubbed")
-        elif not original:
-            checks.append("Confirm whether English audio is dubbed.")
+        tags.append("English Dubbed")
     elif len(audio) > 1:
         if not original:
             checks.append("Confirm the original audio language for Dual or Multi Audio.")
@@ -177,7 +175,7 @@ def _language_tags(meta: Meta, checks: list[str]) -> list[str]:
         else:
             tags.append("Dual Audio" if audio == {original, "en"} else "Multi Audio")
     if "en" not in audio and "en" not in subs:
-        if not subs or None in subs:
+        if None in subs or (not subs and meta.subtitle_languages is None):
             checks.append("Confirm subtitle languages and RAW eligibility. Check for subtitled releases first.")
         else:
             tags.append("RAW")
@@ -227,7 +225,7 @@ def _media_tags(meta: Meta, report: Path, checks: list[str]) -> list[str]:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
     if len(tracks) > 1:
         checks.append("Confirm an original-language track and any remux track limits.")
-    tags = _language_tags(meta, checks)
+    tags = _language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
     if "HDR10+" in hdr:
         tags.append("HDR10+")
@@ -238,6 +236,97 @@ def _media_tags(meta: Meta, report: Path, checks: list[str]) -> list[str]:
     if depth == "10":
         tags.append("10-bit")
     return tags
+
+
+@dataclass(frozen=True)
+class AnimeZTitle:
+    name: str
+    collection: str
+    coverage: str | None
+    expected_files: int
+    checks: list[str]
+
+
+def review_title(
+    meta: Meta,
+    report: Path,
+    *,
+    title: str,
+    year: int,
+    format_name: str,
+    episodes: str | None = None,
+    complete: bool = False,
+    airing: str | None = None,
+    specials: bool = False,
+    extras: bool = False,
+) -> AnimeZTitle:
+    """Build the same title for the app preview and for submission."""
+    checks = [
+        "Verify the AniDB main title, one catalog entry, duplicate status and upload rights.",
+        "Review credits, adult flag, screenshots, full MediaInfo and seeding requirements.",
+    ]
+    group = (meta.tag or "").removeprefix("-").strip().strip("[]")
+    name = title.strip().removesuffix(f" [{group}]")
+    has_year = bool(re.search(r"\([12]\d{3}\)", name))
+    collection = "Complete" if complete or format_name == "MOVIE" else "Batch" if meta.tv_pack else "Single"
+    if collection == "Complete" and airing == "ongoing":
+        raise ValueError("An ongoing entry cannot be Complete")
+    if airing == "finished" and collection == "Single" and format_name in {"TV", "TV_SHORT"}:
+        raise ValueError("Finished TV requires a full season or series pack")
+    coverage = None
+    expected_files = 1
+    if format_name == "MOVIE":
+        if episodes or meta.episode or meta.tv_pack or meta.category == "TV":
+            raise ValueError("Movie selection conflicts with episodic metadata")
+    elif complete and not meta.tv_pack and not (episodes or meta.episode):
+        checks.append("Confirm that this single video covers the entire entry.")
+    else:
+        if meta.category == "MOVIE":
+            raise ValueError("Episodic selection conflicts with movie metadata")
+        pattern = re.compile(r"E?(\d+)(?:-E?(\d+))?", re.I)
+        match = pattern.fullmatch(episodes or str(meta.episode))
+        if not match or bool(match[2]) != bool(meta.tv_pack):
+            raise ValueError("Supply a range for a pack or a single episode number")
+        start = int(match[1])
+        if episodes and meta.episode:
+            recorded = pattern.fullmatch(str(meta.episode))
+            if not recorded or (int(recorded[1]), int(recorded[2] or 0)) != (start, int(match[2] or 0)):
+                raise ValueError("Episode selection conflicts with the release")
+        if meta.tv_pack:
+            end = int(match[2])
+            if end <= start:
+                raise ValueError("Episode range must be increasing")
+            expected_files = end - start + 1
+            coverage = f"{start:02d}-{end:02d}"
+            if not complete and meta.season and not has_year and not re.search(r"\bSeason\s+\d+\b", name, re.I):
+                season = int(str(meta.season).upper().removeprefix("S"))
+                if season != 1:
+                    name += f" (Season {season:02d})"
+            checks.append("Verify all episodes in the season, cour or entire entry, or all available episodes for an ongoing catch-up.")
+        else:
+            coverage = f"{start:02d}"
+            if complete:
+                checks.append("Confirm this episode constitutes the entire entry.")
+            elif format_name in {"TV", "TV_SHORT"}:
+                checks.append("Confirm still airing, upload sequence and group/resolution exclusivity.")
+        if not complete:
+            name += f" - {coverage}"
+    if specials:
+        if not meta.tv_pack:
+            raise ValueError("Included specials require a series pack")
+        checks.append("Confirm specials share the same AniDB ID.")
+        name += " + Specials"
+    if extras:
+        if meta.type != "REMUX" or format_name == "MOVIE":
+            raise ValueError("Extras require a remux in this video-only workflow")
+        name += " + Extras"
+    if not has_year:
+        name += f" ({year})"
+    tags = _media_tags(meta, report, checks)
+    if group:
+        name += f" [{group}]"
+    name += "".join(f" [{tag}]" for tag in tags)
+    return AnimeZTitle(name, collection, coverage, expected_files, checks)
 
 
 def prepare(
@@ -270,72 +359,20 @@ def prepare(
         raise ValueError("Check the title, year, anime format and progressive resolution")
     if not meta.audio_languages or not meta.video_width or not meta.video_height:
         raise ValueError("Missing audio languages or video dimensions")
-    checks = [
-        "Verify the AniDB main title, one catalog entry, duplicate status and upload rights.",
-        "Review credits, adult flag, screenshots, full MediaInfo and seeding requirements.",
-    ]
-    group = (meta.tag or "").removeprefix("-").strip().strip("[]")
-    name = title.strip().removesuffix(f" [{group}]")
-    has_year = f"({year})" in name
-    collection = "Complete" if complete or format_name == "MOVIE" else "Batch" if meta.tv_pack else "Single"
-    if collection == "Complete" and airing == "ongoing":
-        raise ValueError("An ongoing entry cannot be Complete")
-    if airing == "finished" and collection == "Single" and format_name in {"TV", "TV_SHORT"}:
-        raise ValueError("Finished TV requires a full season or series pack")
-    coverage = None
-    expected_files = 1
-    if format_name == "MOVIE":
-        if episodes or meta.episode or meta.tv_pack or meta.category == "TV":
-            raise ValueError("Movie selection conflicts with episodic metadata")
-    elif complete and not meta.tv_pack and not (episodes or meta.episode):
-        checks.append("Confirm that this single video covers the entire entry.")
-    else:
-        if meta.category == "MOVIE":
-            raise ValueError("Episodic selection conflicts with movie metadata")
-        pattern = re.compile(r"E?(\d+)(?:-E?(\d+))?", re.I)
-        match = pattern.fullmatch(episodes or str(meta.episode))
-        if not match or bool(match[2]) != bool(meta.tv_pack):
-            raise ValueError("Supply a range for a pack or a single episode number")
-        start = int(match[1])
-        if episodes and meta.episode:
-            recorded = pattern.fullmatch(str(meta.episode))
-            if not recorded or (int(recorded[1]), int(recorded[2] or 0)) != (start, int(match[2] or 0)):
-                raise ValueError("Episode selection conflicts with the release")
-        if meta.tv_pack:
-            end = int(match[2])
-            if end <= start:
-                raise ValueError("Episode range must be increasing")
-            expected_files = end - start + 1
-            coverage = f"{start:02d}-{end:02d}"
-            if not complete and meta.season:
-                season = int(str(meta.season).upper().removeprefix("S"))
-                if season != 1:
-                    name += f" (Season {season:02d})"
-            checks.append("Verify all episodes in the season, cour or entire entry, or all available episodes for an ongoing catch-up.")
-        else:
-            coverage = f"{start:02d}"
-            if complete:
-                checks.append("Confirm this episode constitutes the entire entry.")
-            elif format_name in {"TV", "TV_SHORT"}:
-                checks.append("Confirm still airing, upload sequence and group/resolution exclusivity.")
-        if not complete:
-            name += f" - {coverage}"
-    if specials:
-        if not meta.tv_pack:
-            raise ValueError("Included specials require a series pack")
-        checks.append("Confirm specials share the same AniDB ID.")
-        name += " + Specials"
-    if extras:
-        if meta.type != "REMUX" or format_name == "MOVIE":
-            raise ValueError("Extras require a remux in this video-only workflow")
-        name += " + Extras"
-    if not has_year:
-        name += f" ({year})"
     report = job / "MEDIAINFO_CLEANPATH.txt"
-    tags = _media_tags(meta, report, checks)
-    if group:
-        name += f" [{group}]"
-    name += "".join(f" [{tag}]" for tag in tags)
+    review = review_title(
+        meta,
+        report,
+        title=title,
+        year=year,
+        format_name=format_name,
+        episodes=episodes,
+        complete=complete,
+        airing=airing,
+        specials=specials,
+        extras=extras,
+    )
+    checks = review.checks
     manifest = TorrentManifest(job.parent.parent, job.name)
     torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
     if torrent is None:
@@ -346,10 +383,10 @@ def prepare(
     files = [entry[b"path"][-1] for entry in info[b"files"]] if b"files" in info else [info[b"name"]]
     if format_name == "MOVIE" and len(files) != 1:
         raise ValueError("A movie upload must contain only the movie")
-    if collection == "Single" and len(files) > 1 and not extras:
+    if review.collection == "Single" and len(files) > 1 and not extras:
         raise ValueError("Single requires one episode")
-    if len(files) != expected_files and not (extras or specials):
-        checks.append(f"Verify coverage manually. Found {len(files)} video files for {expected_files} expected episodes.")
+    if len(files) != review.expected_files and not (extras or specials):
+        checks.append(f"Verify coverage manually. Found {len(files)} video files for {review.expected_files} expected episodes.")
     if len(files) == 1 and b"files" in info:
         checks.append("Confirm the single-file folder carries essential information.")
     extensions = {Path(file.decode()).suffix.lower() for file in files}
@@ -360,10 +397,10 @@ def prepare(
     return {
         "anime_id": anime_id,
         "mal_id": mal_id,
-        "name": name,
+        "name": review.name,
         "format": format_name,
-        "collection": collection,
-        "episodes": coverage,
+        "collection": review.collection,
+        "episodes": review.coverage,
         "manual_checks": checks,
         "resolution": meta.resolution,
         "ua_source": meta.source,
