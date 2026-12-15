@@ -17,7 +17,7 @@ from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelectio
 from src.trackers.animez import main, prepare, verify
 
 INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
-FINAL = {**INFO, b"source": b"fictional", b"entropy": b"unique"}
+FINAL = {**INFO, b"source": b"fictional", b"entropy": 73}
 RECORD: dict[str, Any] = {"anime_id": 42, "mal_id": 123, "title": "Example", "year": 2026, "format_name": "TV"}
 
 
@@ -318,6 +318,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     original = base.read_bytes()
     (job / "[ANIMEZ].torrent").write_bytes(b"previously saved")
     async with httpx.AsyncClient(transport=transport, follow_redirects=True) as session:
+        session.cookies.set("animez_test_session", "mock-member", domain="animez.to")
         result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
     assert [(request.method, request.url.path) for request in requests] == [
         ("GET", "/upload"),
@@ -342,6 +343,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     assert publish["is_draft"] == ["0"]
     assert publish["collection_type"] == ["single"]
     assert "file_ids[]" not in publish
+    assert requests[-1].headers["Cookie"] == "animez_test_session=mock-member"
     assert result.torrent_id == 73
     assert result.torrent == job / "[ANIMEZ].torrent"
     assert result.torrent.read_bytes() == downloaded
@@ -387,15 +389,20 @@ async def test_animez_stops_on_unverified_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("oversized", [False, True])
-async def test_animez_rejects_unusable_download(job: Path, animez_transport: Any, monkeypatch: pytest.MonkeyPatch, oversized: bool):
+@pytest.mark.parametrize("problem", ["mismatched payload", "oversized", "missing entropy"])
+async def test_animez_rejects_unusable_download(job: Path, animez_transport: Any, monkeypatch: pytest.MonkeyPatch, problem: str):
     transport, _, replies, _ = animez_transport
-    if oversized:
+    if problem == "oversized":
         monkeypatch.setattr("src.trackers.AVISTAZ.animez.MAX_TORRENT", 128)
         content = b"x" * 129
         message = "exceeds"
     else:
-        content = bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**FINAL, b"pieces": b"z" * 20}})
+        info = dict(FINAL)
+        if problem == "missing entropy":
+            del info[b"entropy"]
+        else:
+            info[b"pieces"] = b"z" * 20
+        content = bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": info})
         message = "saved and verified"
     replies["/torrents/73/download"] = httpx.Response(200, content=content)
     async with httpx.AsyncClient(transport=transport) as session:

@@ -100,11 +100,11 @@ def verify(base: Path, published: Path, *, source: str | None = None, expected_h
 
 
 def verify_candidate(candidate: bytes, published: Path) -> str:
-    """Compare against the submitted bytes even if the base file has since changed."""
-    return _verify_payload(_decode_torrent(candidate)[b"info"], published)
+    """Compare with the submitted bytes and require the site's entropy field."""
+    return _verify_payload(_decode_torrent(candidate)[b"info"], published, require_entropy=True)
 
 
-def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str | None = None, expected_hash: str | None = None) -> str:
+def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str | None = None, expected_hash: str | None = None, require_entropy: bool = False) -> str:
     final = _read_torrent(published)
     info = final[b"info"]
     try:
@@ -117,6 +117,8 @@ def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str 
         raise ValueError("Expected a single HTTPS AnimeZ announce") from None
     if not isinstance(info.get(b"source"), bytes) or not info[b"source"].strip() or (source is not None and info[b"source"] != source.encode()):
         raise ValueError("Missing or unexpected AnimeZ source tag")
+    if require_entropy and b"entropy" not in info:
+        raise ValueError("Missing the finalized AnimeZ entropy field")
     for key in original.keys() | info.keys():
         if key not in {b"source", b"entropy"} and original.get(key) != info.get(key):
             raise ValueError("Published torrent does not match the selected payload")

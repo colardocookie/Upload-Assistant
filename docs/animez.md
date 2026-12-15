@@ -34,6 +34,8 @@ Disc structures, printed media, audiobooks and entries without matching MAL meta
 - Confirm connectability and capacity to seed for at least 24 of the first 48 hours or until three additional seeders exist.
 - Follow the [upload guide](https://animez.to/guides/how-to-create-and-upload-torrent) to create a private torrent with your account announce and submit manually. Download the site's resulting torrent, compare it below, and have the client verify the files before seeding.
 
+AnimeZ staff confirmed that the site adds entropy to avoid infohash collisions across trackers. Download the finalized `.torrent` with the uploader's signed-in session. The tracker requires an acknowledged download of that torrent before it lets a peer scrape it.
+
 ## Compare the downloaded torrent
 
 Keep the original AnimeZ download private. Use the base path from the preview, relative to the release directory.
@@ -48,7 +50,9 @@ The comparison permits changes to source and entropy. Other info fields, includi
 
 ## Evidence and open questions
 
-The [upload rules](https://animez.to/rules/upload-rules) mention a bot source tag via `/masters`. The [guide](https://animez.to/guides/how-to-create-and-upload-torrent) does not establish the full endpoint, authentication, response schema or entropy handling for this implementation. A [community uploader](https://github.com/jhnnr/zbrr/blob/fee8aa6b4d94eb169c8d7afa7ae218793d8f7d4b/src/animez_client.rs) uses forms and a final download. Its [rules mirror](https://github.com/jhnnr/zbrr/blob/fee8aa6b4d94eb169c8d7afa7ae218793d8f7d4b/UPLOAD_RULES.md) informed the local checks. Confirm the supported draft, image, publish and reconciliation workflow before enabling automation.
+The [upload rules](https://animez.to/rules/upload-rules) mention a bot source tag via `/masters`. The [guide](https://animez.to/guides/how-to-create-and-upload-torrent) leaves the bot endpoint, authentication, and response schema unspecified. A [community uploader](https://github.com/jhnnr/zbrr/blob/fee8aa6b4d94eb169c8d7afa7ae218793d8f7d4b/src/animez_client.rs) uses forms and a final download. Its [rules mirror](https://github.com/jhnnr/zbrr/blob/fee8aa6b4d94eb169c8d7afa7ae218793d8f7d4b/UPLOAD_RULES.md) informed the local checks. Confirm the supported draft, image, publish and reconciliation workflow before enabling automation.
+
+Staff also noted that some form fields use Tom Select. In the browser, inspect the original input or select element's `name` and its `element.tomselect.getValue()`. A multi-select can return an array. Compare those values with the matching `FormData.getAll(name)` entries to verify how the form sends them. Capture only the specific field names and option values needed for the mapping. [Tom Select API](https://tom-select.js.org/docs/api/)
 
 ## Test the upload adapter offline
 
@@ -58,4 +62,4 @@ python -m pytest -q tests/test_animez.py
 
 The unregistered adapter in `src/trackers/AVISTAZ/animez.py` follows ExoticaZ's draft, image, publish and download sequence with the archived AnimeZ routes. It accepts an injected HTTP session, a reviewed AnimeZ catalog selection and explicit form values for resolution, rip type, collection and language IDs. Tests use `httpx.MockTransport` and fictional torrents. No account or client setup is needed.
 
-After publication the adapter compares the downloaded torrent against the exact candidate it submitted. It saves the original site bytes only after validation. The standalone AnimeZ CLI continues to offer `prepare` and `verify` through `python -m src.trackers.animez`. Tracker registration is deferred until the member workflow is verified.
+After publication the adapter downloads the torrent through the same session, requires the site-added entropy field, and compares the payload against the exact candidate it submitted. It saves the original site bytes only after validation. The standalone AnimeZ CLI continues to offer `prepare` and `verify` through `python -m src.trackers.animez`. Tracker registration is deferred until the member workflow is verified.
