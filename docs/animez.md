@@ -72,37 +72,10 @@ The adapter in `src/trackers/AVISTAZ/animez.py` follows ExoticaZ's draft, image,
 
 After publication the adapter downloads the torrent through the same session, requires the site-added entropy field, and compares the payload against the exact candidate it submitted. It saves the original site bytes only after validation.
 
-## Try the native tracker in the TrueNAS test build
+## Upload through the normal tracker selector
 
-Build the test image from this checkout with `docker build -t upload-assistant:truenas-animez-test .`. In a test container, mount your UA state directory at `/state` and the release at the usual content mount. For unmodified screenshots, use `frame_overlay: False` in the UA configuration.
+1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt`. Set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce URL in the UA config.
+2. Select **AnimeZ** in the WebUI or use `--trackers ANIMEZ` with your release. UA matches the AnimeZ catalog using the release's MyAnimeList ID and searches for duplicates. If UA can't find the MAL ID during prep, set it with `--mal`.
+3. Confirm the upload in UA. The adapter infers collection type, resolution, rip type, episode coverage, and language selections from the release. It uses the member form's values when those options are visible to UA. If multiple catalog entries match or an option can't be inferred, UA asks for it in the CLI or WebUI. Configure at least six main screenshots.
 
-1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt` and set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce in the UA config.
-2. Use the member form inspector to get the field values and manually review the AnimeZ listing for duplicates. Save the reviewed release to `/state/data/animez-upload.json`. The example values below are illustrative. Replace them with the values from the actual form.
-
-   ```json
-   {
-     "release": "Example.S01E03.1080p.mkv",
-     "duplicates_checked": true,
-     "selection": {
-       "anime_id": 42,
-       "mal_id": 123,
-       "title": "Example Show",
-       "year": 2026,
-       "format_name": "TV",
-       "episodes": "03"
-     },
-     "fields": {
-       "resolution": "1080p",
-       "rip_type": "WEB-DL",
-       "collection_type": "single",
-       "languages": [80],
-       "subtitles": [45],
-       "description": "Release notes and group credit"
-     }
-   }
-   ```
-
-   Use the exact source file or directory basename for `release`. Use the internal AnimeZ ID and the matching MAL ID. If the form sends episode range values separately, set `episode_start` and `episode_end` in `fields` as appropriate. The tracker uploads six to nine validated main screenshots, so configure at least six.
-3. Select **AnimeZ** in the WebUI or pass `--trackers ANIMEZ` to the UA container. For a dry run, also pass `--debug`; AnimeZ prepares the release locally. Remove `--debug` to run the real upload through the normal UA confirmation and upload flow.
-
-The TrueNAS test build uses the duplicate review recorded in the release profile. For publication failures, UA shows the failed step, HTTP status when available, and the draft ID when known. Inspect the draft before retrying after an ambiguous response. A successful upload hands the verified site torrent to the configured UA torrent client.
+A per-release JSON file is no longer used. For a dry run, add `--debug`. The live write sequence starts with an AnimeZ draft. If a write times out, check the existing draft or torrent before retrying. After a successful publish, UA downloads and verifies the finalized site torrent before adding it to the configured client.

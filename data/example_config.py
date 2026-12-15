@@ -746,8 +746,7 @@ config: dict[str, Any] = {
         "ANIMEZ": {
             # Export AnimeZ member cookies to data/cookies/ANIMEZ.txt.
             "announce_url": "",
-            # Empty uses data/animez-upload.json under the UA state directory.
-            "upload_profile": "",
+            "anon": False,
             "inject_delay": 0,
         },
         "ANTHELION": {
