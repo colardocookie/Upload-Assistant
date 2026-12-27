@@ -214,30 +214,42 @@ async def anidb_id_for_mal(
     base_dir: str | Path,
     config: dict[str, Any] | None = None,
     *,
+    anilist_id: int = 0,
     client: httpx.AsyncClient | None = None,
 ) -> int:
     """Look up an unambiguous AniDB ID for a MyAnimeList ID via ARM."""
     if mal_id <= 0:
         return 0
     cache = cache_for(base_dir, config)
-    key = str(mal_id)
+    key = f"{mal_id}:anilist:{anilist_id}" if anilist_id else str(mal_id)
     cached = await cache.get("arm", "mal_to_anidb", key)
     if not is_cache_miss(cached):
         return _positive_int(cached)
 
-    try:
-        if client is not None:
-            response = await client.get(ARM_IDS_URL, params={"source": "myanimelist", "id": mal_id, "include": "anidb"})
-        else:
-            async with httpx.AsyncClient(timeout=10.0) as owned:
-                response = await owned.get(ARM_IDS_URL, params={"source": "myanimelist", "id": mal_id, "include": "anidb"})
+    async def lookup(session: httpx.AsyncClient) -> int:
+        response = await session.get(ARM_IDS_URL, params={"source": "myanimelist", "id": mal_id, "include": "anidb"})
         response.raise_for_status()
         payload = response.json()
+        # A season can have a null MAL mapping in ARM even when AniList
+        # supplies both IDs. Never use this fallback to break an ambiguous tie.
+        if anilist_id > 0 and payload == {"anidb": None}:
+            response = await session.get(ARM_IDS_URL, params={"source": "anilist", "id": anilist_id, "include": "anidb,myanimelist"})
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or cast(dict[str, Any], payload).get("myanimelist") not in (None, mal_id):
+                return 0
+        return _extract_anidb_id(payload)
+
+    try:
+        if client is not None:
+            anidb_id = await lookup(client)
+        else:
+            async with httpx.AsyncClient(timeout=10.0) as owned:
+                anidb_id = await lookup(owned)
     except (httpx.HTTPError, ValueError) as exc:
         logger.debug(f"ANIMEZ: ARM MAL->AniDB lookup unavailable for MAL {mal_id}: {exc}", extra={"markup": False})
         return 0
 
-    anidb_id = _extract_anidb_id(payload)
     await cache.set("arm", "mal_to_anidb", key, anidb_id, negative=anidb_id <= 0)
     return anidb_id
 
@@ -260,12 +272,13 @@ async def resolve_anidb_identity(
     *,
     mal_id: int,
     anidb_id: int = 0,
+    anilist_id: int = 0,
     base_dir: str | Path = "",
     config: dict[str, Any] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[int, str]:
     """Keep the mapped AniDB ID with the title it identifies."""
-    aid = anidb_id if anidb_id > 0 else await anidb_id_for_mal(mal_id, base_dir, config, client=client)
+    aid = anidb_id if anidb_id > 0 else await anidb_id_for_mal(mal_id, base_dir, config, anilist_id=anilist_id, client=client)
     return aid, await anidb_main_title(aid, base_dir, config, client=client)
 
 

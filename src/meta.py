@@ -59,6 +59,7 @@ class Meta:
     adult_media: bool = False
     aither_trumpable: list[dict[str, Any]] | None = field(default_factory=list)
     aka: str = ""
+    anilist_media: dict[str, int] = field(default_factory=dict[str, int])
     anime: bool = False
     animez_review: dict[str, Any] = field(default_factory=dict)
     anon: bool = False

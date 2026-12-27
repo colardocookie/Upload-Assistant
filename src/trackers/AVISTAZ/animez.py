@@ -516,6 +516,15 @@ def _number(value: object) -> int:
     return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value) else 0
 
 
+def _season_media(meta: Meta) -> dict[str, int]:
+    """Use AniList details only while the selected MAL entry and season still match."""
+    media = meta.anilist_media
+    season = _number(str(meta.season or meta.season_int or "").upper().removeprefix("S"))
+    if meta.category != "TV" or not season or media.get("season") != season or media.get("mal_id") != meta.mal_id:
+        return {}
+    return media
+
+
 def _record(item: dict[str, Any], meta: Meta) -> AnimeZRecord | None:
     ids = item.get("external_ids")
     external = cast(dict[str, Any], ids) if isinstance(ids, dict) else {}
@@ -524,6 +533,11 @@ def _record(item: dict[str, Any], meta: Meta) -> AnimeZRecord | None:
     main_title = str(item.get("title_anidb") or item.get("anidb_title") or item.get("anidb_main_title") or "").strip()
     title = str(item.get("title_romaji") or item.get("title") or main_title).strip()
     year = _number(item.get("year") or item.get("release_year") or item.get("season_year")) or _number(meta.year)
+    if meta.category == "TV":
+        # Some catalog entries omit the year or repeat the series premiere.
+        if not year or year == _number(meta.year):
+            year = _season_media(meta).get("year") or year
+        year = _number(item.get("season_year")) or year
     raw_format = str(item.get("format") or "").strip().upper().replace("-", "_").replace(" ", "_")
     format_name = {"TV_SERIES": "TV", "TV_SHOW": "TV", "FILM": "MOVIE"}.get(raw_format, raw_format)
     if mal_id != meta.mal_id or anime_id <= 0 or not title or not 1000 <= year <= 9999 or format_name not in FORMATS:
@@ -754,7 +768,7 @@ def _local_title(meta: Meta, files: list[str]) -> str:
     base = answered.strip() if isinstance(answered, str) and answered.strip() else (meta.title or meta.original_title or meta.name or "").strip()
     if not base:
         return ""
-    year = _number(meta.year)
+    year = _season_media(meta).get("year") or _number(meta.year)
     format_name = "MOVIE" if meta.category == "MOVIE" else "TV"
     coverage = _resolved_coverage(meta, format_name, files)
     extras = _flag(meta, "animez.extras")
@@ -1024,6 +1038,7 @@ class AnimeZTracker:
         return await resolve_anidb_identity(
             mal_id=meta.mal_id,
             anidb_id=record.anidb_id,
+            anilist_id=_season_media(meta).get("id", 0),
             base_dir=meta.base_dir or "",
             config=self.config,
         )

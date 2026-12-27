@@ -30,6 +30,7 @@ from src.dupe_checking import DupeChecker
 from src.exceptions import TrackerRuleError
 from src.manualpackage import _stage_share, _write_archive
 from src.meta import Meta
+from src.tmdb import tmdb_other_meta
 from src.torrent_clients import qbittorrent
 from src.torrent_manifest import TorrentManifest
 from src.trackerhandle import recheck_dupes_after_wait
@@ -1245,6 +1246,71 @@ async def test_animez_non_pack_tops_up_screenshots_and_validates_before_field_pr
     assert captured_counts == [2]
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["subtitles[]"] == ["45", "5", "52"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [True, False])
+@pytest.mark.parametrize("series", ["Tower of God", "Kami no Tou"])
+async def test_animez_uses_season_identity_from_prep_through_publication(job, native_job, native_tracker, animez_transport, monkeypatch, finished, series):
+    # The series is the first search hit. ARM knows the season's AniList to AniDB link but lacks its MAL link.
+    _, requests, replies, _ = animez_transport
+    media = [
+        {"id": 115230, "idMal": 40221, "title": {"english": "Tower of God", "romaji": "Kami no Tou: Tower of God"}, "seasonYear": 2020, "episodes": 13},
+        {"id": 153406, "idMal": 52635, "title": {"english": "Tower of God Season 2", "romaji": "Kami no Tou: Tower of God 2nd Season"}, "seasonYear": 2024, "episodes": 26},
+    ]
+    lookups = []
+
+    def external(request):
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(200, json={"data": {"Page": {"media": media}}})
+        if request.url.path == "/api/v2/themoviedb":
+            return httpx.Response(200, json=[{"themoviedb-season": 2, "myanimelist": None}])
+        if request.url.path.endswith("/tv/97860"):
+            show = {"name": series, "first_air_date": "2020-04-02", "overview": "", "genres": [{"id": 16, "name": "Animation"}], "original_language": "ja"}
+            return httpx.Response(200, json=show)
+        if request.url.host == "api.themoviedb.org":
+            return httpx.Response(200, json={})
+        if str(request.url).startswith(ARM_IDS_URL):
+            source = request.url.params["source"]
+            lookups.append((source, request.url.params["id"]))
+            return httpx.Response(200, json={"anidb": None} if source == "myanimelist" else {"anidb": 17559, "myanimelist": None})
+        if str(request.url) == ANIDB_TITLES_URL:
+            return httpx.Response(200, content=gzip.compress(b'<animetitles><anime aid="17559"><title type="main">Kami no Tou (2024)</title></anime></animetitles>'))
+        pytest.fail(f"Unexpected request to {request.url.host}")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(**{"transport": httpx.MockTransport(external), **kwargs}))
+    monkeypatch.delattr(native_tracker, "_lookup_anidb_main_title")
+    native_job.update(await tmdb_other_meta(97860, path="Tower of God S02", category="TV", base_dir=native_job.base_dir))
+    assert (native_job.mal_id, native_job.year) == (52635, 2020)
+    native_job.tv_pack, native_job.season, native_job.episode = True, "S02", ""
+    native_job.unattended = True
+    native_job.tag = ""
+    pack(job, 1, 26)
+    info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+    replies["/torrents/73/download"] = httpx.Response(
+        200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
+    )
+    entries = [
+        {"id": 41, "mal_id": 40221, "title_anidb": "Kami no Tou", "year": 2020, "format": "TV", "status": "finished", "episodes": 13},
+        {"id": 42, "mal_id": 52635, "title_romaji": "Kami no Tou: Ouji no Kikan", "format": "TV", "episodes": 26, "status": "finished" if finished else ""},
+    ]
+    if not finished:
+        entries[1]["year"] = 2020
+    replies["/search"] = httpx.Response(200, json={"animes": entries, "torrents": [{"id": 9, "anime_id": 41, "name": "Kami no Tou (2020)"}]})
+    expected = "Kami no Tou (2024)" if finished else "Kami no Tou (2024) - 01-26"
+    assert await native_tracker.get_name(native_job) == expected
+    assert (await native_tracker.get_payload_preview(native_job)).name == expected
+    selection = native_job.animez_review["selection"]
+    assert (selection["anime_id"], selection["mal_id"], selection["anidb_id"], selection["year"]) == (42, 52635, 17559, 2024)
+    assert await native_tracker.search_existing(native_job) == []
+    assert await native_tracker.upload(native_job)
+    assert lookups == [("myanimelist", "52635"), ("anilist", "153406")]
+    draft = next(request for request in requests if request.url.path == "/torrents")
+    assert b'name="anime_id"\r\n\r\n42' in draft.content
+    assert f'name="name"\r\n\r\n{expected}'.encode() in draft.content
+    publish = parse_qs(next(request for request in requests if request.url.path == "/torrents/73").content.decode())
+    assert (publish["name"], publish["episode_start"], publish["episode_end"]) == ([expected], ["1"], ["26"])
 
 
 @pytest.mark.asyncio

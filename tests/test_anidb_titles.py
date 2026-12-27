@@ -12,11 +12,37 @@ import httpx
 import pytest
 
 from src import anidb_titles
-from src.anidb_titles import anidb_main_title, parse_anidb_main_titles
+from src.anidb_titles import anidb_id_for_mal, anidb_main_title, parse_anidb_main_titles
 from src.metadata_cache import cache_for, set_run_disabled
 
 XML = b'<animetitles><anime aid="3"><title type="main">Title</title></anime></animetitles>'
 CONFIG = {"DEFAULT": {"metadata_cache_dir": "cache"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mal_result, anilist_result, expected",
+    [
+        ({"anidb": 3}, None, 3),
+        ([{"anidb": 3}, {"anidb": 4}], None, 0),
+        ({"anidb": None}, {"anidb": 4, "myanimelist": None}, 4),
+        ({"anidb": None}, {"anidb": 4, "myanimelist": 123}, 4),
+        ({"anidb": None}, {"anidb": 4, "myanimelist": 999}, 0),
+        ({"anidb": None}, [{"anidb": 3}, {"anidb": 4}], 0),
+    ],
+)
+async def test_anilist_fallback_only_for_missing_mal_mapping(tmp_path, mal_result, anilist_result, expected):
+    requests = []
+
+    def handler(request):
+        source = request.url.params["source"]
+        requests.append(source)
+        return httpx.Response(200, json=mal_result if source == "myanimelist" else anilist_result)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(2):
+            assert await anidb_id_for_mal(123, tmp_path, anilist_id=456, client=client) == expected
+    assert requests == (["myanimelist"] if anilist_result is None else ["myanimelist", "anilist"])
 
 
 def test_late_dtd_and_entities_refused():

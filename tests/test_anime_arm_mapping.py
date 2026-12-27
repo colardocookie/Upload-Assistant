@@ -122,6 +122,52 @@ def test_manual_mal_bypasses_arm(tmp_path):
     assert post.call_args.kwargs["json"]["variables"] == {"search": 234}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("sequel", ["Tower of God Season 2", "Tower of God 2nd Season"])
+def test_anilist_season_match_beats_exact_series_title(tmp_path, reverse, sequel):
+    media = [
+        {"id": 115230, "idMal": 40221, "title": {"english": "Tower of God"}, "seasonYear": 2020, "episodes": 13},
+        {"id": 153406, "idMal": 52635, "title": {"english": sequel}, "seasonYear": 2024, "episodes": 26},
+    ]
+    if reverse:
+        media.reverse()
+    response = httpx.Response(200, json={"data": {"Page": {"media": media}}})
+    meta = Meta(base_dir=str(tmp_path), category="TV", filename="Tower of God S02")
+    with patch("src.tmdb.httpx.AsyncClient.post", new=AsyncMock(return_value=response)) as post:
+        assert asyncio.run(get_romaji("Tower of God", 0, meta))[1:5] == (52635, sequel, "2024", 26)
+        assert meta.anilist_media == {"id": 153406, "mal_id": 52635, "season": 2, "year": 2024}
+        meta.filename = "Tower of God S01"
+        assert asyncio.run(get_romaji("Tower of God", 0, meta))[1:5] == (40221, "Tower of God", "2020", 13)
+        assert not meta.anilist_media
+    assert post.await_count == 1
+
+
+@pytest.mark.parametrize("alternative", ["Dragon Ball Z Season 2", "Dragon Ball 2nd Season OVA", "Dragon Bell Season 2", "Dragon Ball Season 3"])
+def test_season_number_does_not_promote_another_series(tmp_path, alternative):
+    media = [
+        {"id": 101, "idMal": 1, "title": {"english": alternative}},
+        {"id": 102, "idMal": 2, "title": {"english": "Dragon Ball"}},
+    ]
+    response = httpx.Response(200, json={"data": {"Page": {"media": media}}})
+    meta = Meta(base_dir=str(tmp_path), category="TV", season_int=2)
+    with patch("src.tmdb.httpx.AsyncClient.post", new=AsyncMock(return_value=response)):
+        assert asyncio.run(get_romaji("Dragon Ball", 0, meta))[1] == 2
+        assert not meta.anilist_media
+
+
+def test_tied_season_entries_do_not_default_to_the_series(tmp_path):
+    media = [
+        {"id": 101, "idMal": 1, "title": {"english": "Example"}},
+        {"id": 102, "idMal": 2, "title": {"english": "Example Season 2"}},
+        {"id": 103, "idMal": 3, "title": {"english": "Example 2nd Season"}},
+    ]
+    response = httpx.Response(200, json={"data": {"Page": {"media": media}}})
+    meta = Meta(base_dir=str(tmp_path), category="TV", season_int=2)
+    with patch("src.tmdb.httpx.AsyncClient.post", new=AsyncMock(return_value=response)):
+        assert asyncio.run(get_romaji("Example", 0, meta))[1] == 0
+        assert not meta.anilist_media
+
+
 @pytest.mark.parametrize("arm_mal", [0, 123])
 def test_missing_arm_or_anilist_mapping_falls_back_to_title(tmp_path, arm_mal):
     meta = Meta(base_dir=str(tmp_path), category="TV", tmdb_id=345, filename="Astral.Journey.S02E01.mkv")
@@ -145,6 +191,7 @@ def test_missing_arm_or_anilist_mapping_falls_back_to_title(tmp_path, arm_mal):
         ({"filename": "Astral.Journey.S02E01.mkv"}, 2),
         ({"filename": "Astral.Journey.14.mkv"}, None),
         ({"season": "S04"}, 4),
+        ({"season_int": 2}, 2),
         ({}, None),
     ],
 )
