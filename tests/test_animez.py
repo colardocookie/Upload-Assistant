@@ -239,7 +239,7 @@ def test_collection_labels_and_title(job: Path):
     update(job, episode="E1148-E1186", tv_pack=True, season=33, tag="--ZR-")
     pack(job, 1148, 1186, "SP01.mkv")
     batch = prepare(job, specials=True, **RECORD)
-    assert batch["name"] == "Example (Season 33) - 1148-1186 + Specials (2026) [-ZR-]"
+    assert batch["name"] == "Example (Season 33) - 1148-1186 + Special (2026) [-ZR-]"
     assert batch["collection"] == "Batch"
     with pytest.raises(ValueError, match="ongoing"):
         prepare(job, complete=True, airing="ongoing", **RECORD)
@@ -844,7 +844,7 @@ async def test_native_animez_asks_for_ambiguous_catalog_match(native_job: Meta, 
             1992,
             {"episode": "E01-E57", "tv_pack": True, "season": 1, "tag": "-BuriBuri", "bit_depth": 10},
             {"specials": True},
-            "Crayon Shin-chan - 01-57 + Specials (1992) [BuriBuri] [10-bit]",
+            "Crayon Shin-chan - 01-57 + Special (1992) [BuriBuri] [10-bit]",
         ),
         (
             "Cowboy Bebop",
@@ -1667,7 +1667,7 @@ async def test_manual_checks_visible_and_block_unattended(job, native_job, nativ
     (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nFormat : AVC\nBit depth : 8 bits\nAudio\nFormat : TrueHD\n")
     preview = await native_tracker.get_payload_preview(native_job)
     checks = str(preview.find("manual_checks").value)
-    assert all(word in checks for word in ("AC-3", "specials", "mixed containers"))
+    assert all(word in checks for word in ("AC-3", "the special shares", "mixed containers"))
     assert not await native_tracker.upload(native_job)
     assert all(request.method == "GET" for request in requests)
 
@@ -2107,7 +2107,8 @@ def test_complete_cannot_cover_only_part_of_the_entry(job, start, end, count):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["yes", "no", "unattended", "confirmed", "declined"])
-async def test_animez_half_episode_pack(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, decision):
+@pytest.mark.parametrize("additional, label", [([], "Special"), (["Elfen.Lied.SP01.mkv"], "Specials")])
+async def test_animez_half_episode_pack(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, decision, additional, label):
     _, requests, replies, _ = animez_transport
     native_job.tv_pack, native_job.season, native_job.episode = True, "S01", ""
     native_catalog["animes"][0].update(status="finished", episode_count=13, title_anidb="Elfen Lied")
@@ -2120,6 +2121,7 @@ async def test_animez_half_episode_pack(job, native_job, native_tracker, native_
         *(f"Elfen.Lied.S01E{n:02d}.Episode.Title.1080p.BluRay.DDP5.1.x265-release.mkv" for n in range(2, 13)),
         "Elfen.Lied.S01E13.No.Return.Erleuchtung.1080p.BluRay.DDP5.1.x265-release.mkv",
         special,
+        *additional,
     ]
     native_job.unattended = decision in {"unattended", "confirmed"}
     if decision == "confirmed":
@@ -2132,7 +2134,7 @@ async def test_animez_half_episode_pack(job, native_job, native_tracker, native_
     monkeypatch.setattr("src.manual_input.cli_ui.ask_string", ask_range)
     monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", ask_special)
     name = await native_tracker.get_name(native_job)
-    assert name == "Elfen Lied + Specials (2026) [Group]"
+    assert name == f"Elfen Lied + {label} (2026) [Group]"
     assert native_job.animez_review["episodes"] == "01-13"
     assert native_job.animez_review["collection"] == "Complete"
     info = {key: value for key, value in INFO.items() if key != b"length"}
@@ -2142,7 +2144,8 @@ async def test_animez_half_episode_pack(job, native_job, native_tracker, native_
         200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
     )
     reviewed = await native_tracker._review(job, native_job, native_job.animez_review["selection"])
-    assert reviewed["files"]["specials"] == [special]
+    assert reviewed["files"]["specials"] == [special, *additional]
+    assert reviewed["name"] == name
     assert len(reviewed["files"]["episodes"]) == 13
     approved = decision in {"yes", "confirmed"}
     assert await native_tracker.upload(native_job) is approved
@@ -2151,7 +2154,7 @@ async def test_animez_half_episode_pack(job, native_job, native_tracker, native_
         ask_special.assert_not_called()
     else:
         ask_special.assert_called_once()
-        assert "10.5" in ask_special.call_args.args[0]
+        assert f"Include {1 + len(additional)} {label.lower()} (10.5)" in ask_special.call_args.args[0]
     if approved:
         publish = parse_qs(requests[-2].content.decode())
         assert publish["name"] == [name]
@@ -2288,6 +2291,51 @@ async def test_animez_pack_never_infers_from_catalog_count_alone(job, native_job
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("specials, suffix", [([], ""), (["Specials/01.mkv"], " + Special"), (["Specials/01.mkv", "Example.S00E02.mkv"], " + Specials")])
+async def test_animez_provisional_special_labels(job, native_job, native_tracker, specials, suffix):
+    (job / "BASE.torrent").unlink()
+    native_job.debug, native_job.tv_pack, native_job.episode, native_job.season = True, True, "", "S01"
+    native_job.year = ""
+    native_job.path = job / "Specials" / "Example"
+    native_job.filelist = [str(native_job.path / name) for name in ["01.mkv", "02.mkv", "Specials/notes.txt", *specials]]
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == f"[Provisional] Example - 01-02{suffix} [Group]"
+
+
+@pytest.mark.asyncio
+async def test_animez_torrent_special_count_overrides_stale_filelist(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    _, requests, replies, _ = animez_transport
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.tv_pack, native_job.episode = True, ""
+    native_job.filelist = ["01.mkv", "02.mkv", "SP01.mkv"]
+    pack(job, 1, 2, "SP01.mkv", "SP02.mkv")
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Example + Specials (2026) [Group]"
+    confirm = Mock(return_value=False)
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", confirm)
+    assert not await native_tracker.upload(native_job)
+    assert "Include 2 specials on this same AniDB entry?" in confirm.call_args.args[0]
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_animez_changed_special_count_requires_fresh_confirmation(job, native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.tv_pack, native_job.episode = True, ""
+    native_job.answers["animez.specials"] = "yes"
+    (job / "BASE.torrent").unlink()
+    native_job.filelist = ["01.mkv", "02.mkv", "SP01.mkv"]
+    assert await native_tracker.get_name(native_job) == "Example + Special (2026) [Group]"
+    pack(job, 1, 2, "SP01.mkv", "SP02.mkv")
+    assert not await native_tracker.upload(native_job)
+    assert "release name changed" in native_job.tracker_status["ANIMEZ"]["status_message"]
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
 async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job, native_tracker, native_catalog, animez_transport):
     _, _, replies, _ = animez_transport
     native_catalog["animes"][0].update(status="finished", episode_count=2)
@@ -2301,6 +2349,14 @@ async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job,
     assert native_job.animez_review["collection"] == "Complete"
     assert native_job.animez_review["files"]["specials"] == ["SP01.mkv"]
     assert native_job.animez_review["files"]["extras"] == ["NCOP.mkv"]
+    assert " + Special + Extras (2026)" in native_job.animez_review["name"]
+
+
+@pytest.mark.parametrize("suffix", ["Special", "Specials", "Special + Extras"])
+def test_animez_special_suffix_does_not_extend_episode_range(suffix):
+    from src.animez_labels import episode_ranges
+
+    assert list(episode_ranges(f"Example - 01-13 + {suffix} (2026) [Group]")) == [(1, 13, False)]
 
 
 @pytest.mark.asyncio

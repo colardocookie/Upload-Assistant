@@ -513,6 +513,10 @@ class AnimeZTitle:
     unresolved: list[str]
 
 
+def special_label(count: int) -> str:
+    return "Special" if count == 1 else "Specials"
+
+
 def review_title(
     meta: Meta,
     report: Path | None,
@@ -523,7 +527,7 @@ def review_title(
     episodes: str | None = None,
     complete: bool = False,
     airing: str | None = None,
-    specials: bool = False,
+    special_count: int = 0,
     extras: bool = False,
     require_report: bool = True,
 ) -> AnimeZTitle:
@@ -579,11 +583,9 @@ def review_title(
                 reminders.append("Confirm still airing, upload sequence and group/resolution exclusivity.")
         if not complete:
             name += f" - {coverage}"
-    if specials:
-        if not meta.tv_pack:
-            raise ValueError("Included specials require a series pack")
-        reminders.append("Confirm specials share the same AniDB ID.")
-        name += " + Specials"
+    if special_count:
+        reminders.append("Confirm the special shares the same AniDB ID." if special_count == 1 else "Confirm the specials share the same AniDB ID.")
+        name += f" + {special_label(special_count)}"
     if extras:
         if meta.type != "REMUX" or format_name == "MOVIE":
             raise ValueError("Extras require a remux in this video-only workflow")
@@ -634,6 +636,11 @@ def classify_video(filename: str, *, in_pack: bool = True) -> tuple[str, int | N
     return "episodes", int(season) if re.fullmatch(r"\d{1,3}", season) else None, int(episode) if re.fullmatch(r"\d{1,6}", episode) else None
 
 
+def count_specials(names: Sequence[str]) -> int:
+    # Special markers are recognized before regular episode number parsing.
+    return sum(classify_video(name, in_pack=False)[0] == "specials" for name in names)
+
+
 def _base_torrent(job: Path) -> Path:
     manifest = TorrentManifest(job.parent.parent, job.name)
     torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
@@ -644,15 +651,27 @@ def _base_torrent(job: Path) -> Path:
     return torrent
 
 
+def _torrent_filenames(info: dict[bytes, Any]) -> list[str]:
+    if b"files" not in info:
+        return [info[b"name"].decode()]
+    return ["/".join(part.decode() for part in item[b"path"]) for item in info[b"files"]]
+
+
 def pack_filenames(meta: Meta, job: Path | None) -> list[str]:
-    # Confirmation usually precedes hashing. Resumed jobs may have only a torrent.
-    names = [path.name for path in map(Path, meta.filelist or []) if path.suffix.lower() in VIDEO_EXTENSIONS]
-    if not names and job is not None:
+    # Use the actual pack when available. Before hashing, keep subfolders such as Specials/.
+    if job is not None:
         try:
-            info = _read_torrent(_base_torrent(job))[b"info"]
-            return ["/".join(part.decode() for part in item[b"path"]) for item in info.get(b"files", [])]
+            return _torrent_filenames(_read_torrent(_base_torrent(job))[b"info"])
         except OSError, ValueError:
-            return []
+            pass
+    root = Path(meta.path) if meta.path else None
+    names: list[str] = []
+    for path in map(Path, meta.filelist or []):
+        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        if root and path.is_relative_to(root):
+            path = path.relative_to(root)
+        names.append(path.name if path.is_absolute() else path.as_posix())
     return names
 
 
@@ -689,12 +708,11 @@ def pack_coverage(meta: Meta, names: Sequence[str], answer: str = "") -> str:
     return f"{span[0]:02d}-{span[1]:02d}" if span else ""
 
 
-def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
+def _classify_files(info: dict[bytes, Any], names: Sequence[str], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = {"episodes": [], "specials": [], "extras": []}
     numbers: list[int] = []
     seasons: set[int] = set()
-    for item in info.get(b"files", [{b"path": [info[b"name"]]}]):
-        filename = "/".join(part.decode() for part in item[b"path"])
+    for filename in names:
         kind, season, number = classify_video(filename, in_pack=meta.tv_pack)
         groups[kind].append(filename)
         if number is not None:
@@ -826,11 +844,8 @@ def prepare(
         raise ValueError("Missing audio languages or video dimensions")
     report = job / "MEDIAINFO_CLEANPATH.txt"
     torrent = _base_torrent(job)
-    if meta.tv_pack and format_name != "MOVIE" and (not episodes or episodes.isdecimal()):
-        coverage = pack_coverage(meta, pack_filenames(meta, job), episodes or "")
-        if episodes and not coverage:
-            raise ValueError("The episode count must match the pack. Enter the actual range, for example 01-13 or 14-26.")
-        episodes = coverage or None
+    if specials and not meta.tv_pack:
+        raise ValueError("Included specials require a series pack")
     selection: AnimeZSelection = {
         "episode_count": episode_count,
         "anime_id": anime_id,
@@ -848,6 +863,13 @@ def prepare(
     stamp = _input_stamp(job, meta, torrent, report) if report.is_file() and torrent.is_file() else ""
     if previous and stamp and previous.get("input_stamp") == stamp and previous["selection"] == selection and (preview or len(previous["screenshots"]) >= 6):
         return previous
+    info = _read_torrent(torrent)[b"info"] if not preview or torrent.is_file() else None
+    names = _torrent_filenames(info) if info is not None else pack_filenames(meta, None)
+    if meta.tv_pack and format_name != "MOVIE" and (not episodes or episodes.isdecimal()):
+        coverage = pack_coverage(meta, names, episodes or "")
+        if episodes and not coverage:
+            raise ValueError("The episode count must match the pack. Enter the actual range, for example 01-13 or 14-26.")
+        episodes = selection["episodes"] = coverage or None
     review = review_title(
         meta,
         report,
@@ -857,7 +879,7 @@ def prepare(
         episodes=episodes,
         complete=complete,
         airing=airing,
-        specials=specials,
+        special_count=count_specials(names) if specials else 0,
         extras=extras,
         require_report=not preview or report.is_file(),
     )
@@ -878,9 +900,8 @@ def prepare(
     if meta.tv_pack and airing != "finished":
         reminders.append("Confirm the pack includes all available episodes and respects release ownership.")
     files: dict[str, list[str]] = {}
-    if not preview or torrent.is_file():
-        info = _read_torrent(torrent)[b"info"]
-        files = _classify_files(info, review, specials, extras, meta)
+    if info is not None:
+        files = _classify_files(info, names, review, specials, extras, meta)
         if len(files["episodes"]) == 1 and b"files" in info and not specials and not extras:
             reminders.append("Confirm the single-file folder carries essential information.")
         extensions = {Path(name).suffix.lower() for group in files.values() for name in group}

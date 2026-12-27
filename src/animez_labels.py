@@ -159,7 +159,7 @@ _EPISODE_LABEL = re.compile(
     rf"|{_EXPLICIT_START}{_EPISODE_WORD}(?=\D*\d)",
     re.I,
 )
-_CONTINUATION = re.compile(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|\+(?!\s*(?:Specials|Extras)\b)|through\b|thru\b)", re.I)
+_CONTINUATION = re.compile(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|\+(?!\s*(?:Specials?|Extras)\b)|through\b|thru\b)", re.I)
 # Look ahead so overlapping pairs in "S01-02-04..." are checked independently.
 _NUMERIC_RANGE = re.compile(rf"(?<!\d)(?!{_YEAR})\d+(?:v\d+)?{_EPISODE_SUFFIX}?(?={_RANGE_JOIN}\d)", re.I)
 _LEADING_TAGS = re.compile(r"\s*(?:(?:\[[^\[\]]*\]|\([^()]*\))\s*)*")

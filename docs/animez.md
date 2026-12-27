@@ -20,7 +20,9 @@ For a single episode, omit `--episodes` if UA already knows the number. For a pa
 
 Use `--specials` only for pack specials sharing the same AniDB entry. Use `--extras` for eligible remux extras. Upload OVAs and ONAs separately. Never rename the original video files.
 
-For example, a folder containing `S01E01` through `S01E13` plus `S01E10.5` has 13 regular episodes and one potential special. UA keeps all 14 files and previews `+ Specials`. Before creating a draft, the native uploader asks whether the half episode belongs to the same AniDB entry unless you already confirmed it with `--answer animez.specials=yes`. If it belongs to a separate entry, decline and prepare the regular episodes as a separate pack. A half episode cannot fill a gap in the regular numbering.
+AnimeZ titles show `+ Special` for one special and `+ Specials` for two or more. Remux extras are counted separately. For example, a folder containing `S01E01` through `S01E13` plus `S01E10.5` keeps all 14 files and shows `+ Special` with regular episode coverage `01-13`. A half episode cannot fill a gap in the regular numbering.
+
+Before creating a draft, the native uploader asks whether the detected specials belong to the same AniDB entry unless you already confirmed them with `--answer animez.specials=yes`. If a special belongs to a separate entry, decline and prepare the regular episodes as a separate pack.
 
 The JSON preview includes a suggested title, collection label, technical fields, manual checks, the base torrent and up to nine distinct captures from the job's screenshot manifest. For packs the review can also use episode captures from `FILE_*` groups. It rejects invalid or incorrectly sized images and deduplicates by decoded pixels. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. The tool avoids guessing RAW from missing subtitle data. Check the full English MediaInfo report for completeness and personal paths before sharing.
 

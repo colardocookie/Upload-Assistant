@@ -34,6 +34,7 @@ from src.trackers.animez import (
     VIDEO_EXTENSIONS,
     AnimeZReleaseReview,
     MissingScreenshotsError,
+    count_specials,
     detected_subtitles,
     half_episode,
     language_tags,
@@ -44,6 +45,7 @@ from src.trackers.animez import (
     pack_filenames,
     prepare,
     review_title,
+    special_label,
     verify_candidate,
 )
 from src.trackers.animez import AnimeZSelection as AnimeZSelection
@@ -655,7 +657,7 @@ def _best_effort_title(
     format_name: str,
     coverage: str = "",
     complete: bool = False,
-    specials: bool = False,
+    special_count: int = 0,
     extras: bool = False,
 ) -> str:
     base = title.strip()
@@ -676,8 +678,8 @@ def _best_effort_title(
             name += f" - {formatted}"
         else:
             name += f" - {coverage}"
-    if specials and meta.tv_pack:
-        name += " + Specials"
+    if special_count and meta.tv_pack:
+        name += f" + {special_label(special_count)}"
     if extras and meta.type == "REMUX" and format_name != "MOVIE":
         name += " + Extras"
     if not has_year and 1000 <= year <= 9999:
@@ -700,7 +702,7 @@ def _format_preview_title(
     episodes: str | None = None,
     airing: str | None = None,
     complete: bool = False,
-    specials: bool = False,
+    special_count: int = 0,
     extras: bool = False,
 ) -> tuple[str, str, str]:
     has_year = bool(re.search(r"\([12]\d{3}\)", title))
@@ -712,7 +714,7 @@ def _format_preview_title(
             format_name=format_name,
             coverage=episodes or "",
             complete=complete,
-            specials=specials,
+            special_count=special_count,
             extras=extras,
         )
         return fallback, "", "Release year is missing"
@@ -726,7 +728,7 @@ def _format_preview_title(
             episodes=episodes,
             airing=airing,
             complete=complete,
-            specials=specials,
+            special_count=special_count,
             extras=extras,
             require_report=False,
         )
@@ -739,22 +741,20 @@ def _format_preview_title(
             format_name=format_name,
             coverage=episodes or "",
             complete=complete,
-            specials=specials,
+            special_count=special_count,
             extras=extras,
         )
         return fallback, "", str(error)
 
 
-def _local_title(meta: Meta) -> str:
+def _local_title(meta: Meta, files: list[str]) -> str:
     answered = meta.answers.get("animez.title")
     base = answered.strip() if isinstance(answered, str) and answered.strip() else (meta.title or meta.original_title or meta.name or "").strip()
     if not base:
         return ""
     year = _number(meta.year)
     format_name = "MOVIE" if meta.category == "MOVIE" else "TV"
-    files = pack_filenames(meta, None) if meta.tv_pack else []
     coverage = _resolved_coverage(meta, format_name, files)
-    specials = _flag(meta, "animez.specials") or any(map(half_episode, files))
     extras = _flag(meta, "animez.extras")
     formatted, _, _ = _format_preview_title(
         meta,
@@ -763,7 +763,7 @@ def _local_title(meta: Meta) -> str:
         format_name=format_name,
         episodes=coverage or None,
         complete=format_name == "MOVIE",
-        specials=specials,
+        special_count=count_specials(files),
         extras=extras,
     )
     return formatted
@@ -786,7 +786,7 @@ def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str, 
         "episodes": coverage or None,
         "airing": record.airing,
         "complete": complete,
-        "specials": _flag(meta, "animez.specials") or any(map(half_episode, files)),
+        "specials": _flag(meta, "animez.specials") or count_specials(files) > 0,
         "extras": _flag(meta, "animez.extras"),
     }
 
@@ -1103,21 +1103,22 @@ class AnimeZTracker:
             episodes=selection.get("episodes"),
             airing=record.airing,
             complete=selection.get("complete", False),
-            specials=selection.get("specials", False),
+            special_count=count_specials(files),
             extras=selection.get("extras", False),
         )
         return formatted, error
 
     async def _resolve_preview(self, meta: Meta, *, allow_prompt: bool) -> _PreviewResolution:
+        files = await _pack_files(meta)
         if meta.debug:
             return _PreviewResolution(
-                name=_local_title(meta),
+                name=_local_title(meta, files),
                 confirmed=False,
                 note="Debug mode skips AnimeZ catalog lookup; the exact AniDB title is resolved on a real upload.",
             )
         if meta.mal_id <= 0:
             return _PreviewResolution(
-                name=_local_title(meta),
+                name=_local_title(meta, files),
                 confirmed=False,
                 note="Set the MyAnimeList ID (--mal) to match the AnimeZ catalog and confirm the AniDB main title.",
             )
@@ -1127,12 +1128,11 @@ class AnimeZTracker:
         except AnimeZUploadError as error:
             logger.debug(f"ANIMEZ: preview catalog lookup fell back to provisional title: {error}", extra={"markup": False})
             return _PreviewResolution(
-                name=_local_title(meta),
+                name=_local_title(meta, files),
                 confirmed=False,
                 note=f"{error}. Confirm the AnimeZ catalog match and AniDB main title before upload.",
             )
 
-        files = await _pack_files(meta)
         identity = await self._resolve_identity(meta, records, files, allow_prompt=allow_prompt)
         if isinstance(identity, _PreviewResolution):
             return identity
@@ -1413,17 +1413,21 @@ class AnimeZTracker:
                 if meta.animez_review and review["name"] != meta.animez_review["name"]:
                     raise AnimeZUploadError("AnimeZ release name changed. Review and confirm the release again")
                 if selection.get("specials") and not _flag(meta, "animez.specials"):
-                    labels = ", ".join(filter(None, map(half_episode, review["files"]["specials"])))
+                    specials = review["files"]["specials"]
+                    labels = ", ".join(filter(None, map(half_episode, specials)))
+                    description = f"{len(specials)} {special_label(len(specials)).lower()}"
+                    if labels:
+                        description += f" ({labels})"
                     question = Question(
                         "animez.specials",
                         "confirm",
-                        f"Include {labels} as a special on this same AniDB entry? Choose no for a separate OVA or ONA.",
+                        f"Include {description} on this same AniDB entry? Choose no for a separate OVA or ONA.",
                         tracker=self.tracker,
                         default=False,
                         remember=False,
                     )
                     if _answer(meta, question.key) is not None or not is_interactive(meta) or not await ask(meta, question):
-                        raise AnimeZUploadError(f"AnimeZ needs confirmation for {labels}. Include only specials sharing the same AniDB entry.")
+                        raise AnimeZUploadError(f"AnimeZ needs confirmation for {description}. Include only specials sharing the same AniDB entry.")
                 for warning in review.get("warnings", []):
                     logger.info(f"[bold red]ANIMEZ: Warning — {warning}[/bold red]")
                 if review["unresolved"]:
