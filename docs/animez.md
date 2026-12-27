@@ -38,7 +38,7 @@ Disc structures, printed media, audiobooks and entries without matching MAL meta
 
 AnimeZ staff confirmed that a Blu-ray encode uses **BDRip**, even when UA lists the source as BluRay. A remux keeps **BluRay Remux**. AnimeZ reserves **BluRay** for original media with both `BDMV` and `CERTIFICATE` directories at the top level. If a saved rip type selects that disc option, clear the answer before uploading a video file.
 
-AnimeZ descriptions use plain text. UA keeps the visible release notes and group credit, removes BBCode formatting and embedded images, and uploads screenshots separately. For a link to appear in the notes, include the URL as visible text. A saved WebUI edit takes precedence over inline notes. Clearing the notes leaves the group credit in place.
+Write AnimeZ release notes as plain text. When publishing, UA sends `<br>` for a line break and `<br><br>` for a blank line. It removes BBCode formatting and embedded images, keeps the group credit, and uploads screenshots separately. For a link to appear in the notes, include the URL as visible text. A saved WebUI edit takes precedence over inline notes. Clearing the notes leaves the group credit in place.
 
 ## Manual checks before submitting
 

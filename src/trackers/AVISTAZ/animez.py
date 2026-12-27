@@ -489,7 +489,7 @@ class AnimeZ:
             "collection_type": fields.collection_type,
             fields.languages_key: [str(value) for value in fields.languages],
             fields.subtitles_key: [str(value) for value in fields.subtitles],
-            "description": _plain_description(fields.description),
+            "description": _plain_description(fields.description).replace("\n", "<br>"),
             "is_anonymous": "1" if fields.anonymous else "0",
         }
         if fields.episode_start is not None:
@@ -564,6 +564,8 @@ def _rip_type(meta: Meta) -> str:
 def _plain_description(text: str) -> str:
     """Render release notes for AnimeZ without stripping literal labels such as [Group] or [HEVC]."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Normalize existing breaks before trimming whitespace and collapsing blank lines.
+    text = re.sub(r"<br[ \t]*/?>", "\n", text, flags=re.I)
     # AnimeZ receives screenshots separately. Drop the embeds, including their image URLs.
     text = re.sub(r"\[(img|image|comparison)(?:[= \t][^\]\n]*)?\].*?\[/\1\]", "\n", text, flags=re.I | re.S)
     text = re.sub(r"\[/(?:td|th)\]", "  ", text, flags=re.I)

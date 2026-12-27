@@ -25,7 +25,7 @@ from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_ca
 from src.cogs.redaction import Redaction, redact_announces
 from src.console import current_release_log_path, logger
 from src.cookie_auth import CookieValidator
-from src.description_review import save_review
+from src.description_review import load_review, save_review
 from src.dupe_checking import DupeChecker
 from src.exceptions import TrackerRuleError
 from src.manualpackage import _stage_share, _write_archive
@@ -496,7 +496,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     assert publish["_method"] == ["PATCH"]
     assert publish["is_draft"] == ["0"]
     assert publish["collection_type"] == ["single"]
-    assert publish["description"] == ["Notes\nCredits [Group]"]
+    assert publish["description"] == ["Notes<br>Credits [Group]"]
     assert "file_ids[]" not in publish and "image_ids[]" not in publish
     assert requests[-1].headers["Cookie"] == "animez_test_session=mock-member"
     assert result.torrent_id == 73
@@ -773,10 +773,22 @@ async def test_animez_plain_description(job: Path, native_job: Meta, native_trac
         save_review(job, notes if origin == "saved" else "")
     assert await native_tracker.upload(native_job)
     publish = parse_qs(requests[-2].content.decode())
-    expected = "Release group: Group" if origin == "cleared" else "Notes [1080p]\n\n- Japanese audio\n- English subtitles\n\nRelease group: Group"
+    expected = "Release group: Group" if origin == "cleared" else "Notes [1080p]<br><br>- Japanese audio<br>- English subtitles<br><br>Release group: Group"
     assert publish["description"] == [expected]
     assert publish["name"] == ["Example - 00 (2026) [Group]"]
     assert native_job.description_inline == (notes if origin == "inline" else "Earlier notes")
+    if origin in {"saved", "cleared"}:
+        assert load_review(job)["content"] == (notes if origin == "saved" else "")
+
+
+@pytest.mark.asyncio
+async def test_animez_description_line_breaks(native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.description_inline = "Source\r\nVideo\rAudio\nSubs<br>Notes<BR />Credits<br/>\n\nThanks"
+    assert await native_tracker.upload(native_job)
+    publish = parse_qs(requests[-2].content.decode())
+    assert publish["description"] == ["Source<br>Video<br>Audio<br>Subs<br>Notes<br>Credits<br><br>Thanks<br><br>Release group: Group"]
 
 
 @pytest.mark.asyncio
