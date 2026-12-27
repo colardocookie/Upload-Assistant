@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, TypeIs, cast
 
 from src.app_paths import STATE_DIR
+from src.meta import Meta
 from src.upload_schedule import parse_duration
 
 # Required top-level sections
@@ -405,13 +406,7 @@ def validate_config(
 
     # Apply exclusions to the same selection for all tracker and host checks.
     trackers_section = _as_dict(config_dict.get("TRACKERS"))
-    selected: object = trackers_section.get("default_trackers", "") if active_trackers is None else active_trackers
-    if isinstance(selected, str):
-        selected = selected.split(",")
-    trackers_upper = [t.strip().upper() for t in selected if isinstance(t, str) and t.strip()] if _is_obj_list(selected) else []
-    if isinstance(trackers_remove, str) and trackers_remove:
-        removed = {name.strip().upper() for name in trackers_remove.split(",")}
-        trackers_upper = [name for name in trackers_upper if name not in removed]
+    trackers_upper = Meta.resolve_trackers(active_trackers, trackers_remove, defaults=trackers_section.get("default_trackers"))
 
     tracker_errors, tracker_warnings = _validate_trackers_section(trackers_section, trackers_upper)
     errors.extend(tracker_errors)

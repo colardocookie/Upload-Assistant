@@ -18,6 +18,7 @@ import bencodepy
 import httpx
 import pytest
 from PIL import Image
+from rich.markup import render
 
 from src import screenshot_manifest, takescreens, trackerstatus, webui_events
 from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_cache, parse_anidb_main_titles, resolve_anidb_identity, resolve_anidb_main_title
@@ -876,7 +877,14 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "folder, filename",
-    [("Example", "0{}.mkv"), ("Example 2nd Season", "0{}.mkv"), ("Example", "Example 2nd Season - 0{}.mkv"), ("Example", "Example 2nd Season E0{}.mkv")],
+    [
+        ("Example", "0{}.mkv"),
+        ("Example 2nd Season", "0{}.mkv"),
+        ("Example 2ndSeason", "0{}.mkv"),
+        ("Example", "Example 2nd Season - 0{}.mkv"),
+        ("Example", "Example 2ndSeason - 0{}.mkv"),
+        ("Example", "Example 2nd Season E0{}.mkv"),
+    ],
 )
 async def test_animez_complete_pack_title_and_form_agree(
     job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any, folder: str, filename: str
@@ -1616,6 +1624,9 @@ async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job,
         ({"episode_start": 3, "name": "Example - 03 \u2014 04"}, 4),
         ({"episode_start": 3, "name": "Example - 03 - 04v2"}, 4),
         ({"episode_start": 3, "name": "Example - 03 through 04"}, 3),
+        ({"episode_start": 3, "name": "Example - 03 [Group] + 04"}, 3),
+        ({"episode_start": 3, "name": "Example - 03 + [Ep04]"}, 3),
+        ({"episode_start": 3, "name": "Example - 03 (2026) [Group] [HDR10+] & 04"}, 3),
     ],
 )
 async def test_overlapping_batch_never_publishes_unattended(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, bounds, expected_end):
@@ -1644,13 +1655,14 @@ async def test_overlapping_batch_never_publishes_unattended(job, native_job, nat
 
 
 @pytest.mark.asyncio
-async def test_unattended_batch_can_publish_when_earlier_range_is_disjoint(job, native_job, native_tracker, native_catalog, animez_transport):
+@pytest.mark.parametrize("suffix", ["[Group] 1080p", "[HDR10+]", "(2026) [Group] [1080p] [Dual Audio] [HDR10] [DV] [HLG]"])
+async def test_unattended_batch_can_publish_when_earlier_range_is_disjoint(job, native_job, native_tracker, native_catalog, animez_transport, suffix):
     _, requests, replies, _ = animez_transport
     native_job.season, native_job.episode = "S01", "E04-E05"
     native_job.tv_pack = native_job.unattended = True
     pack(job, 4, 5)
     native_catalog["animes"][0].update(status="finished", episode_count=10)
-    native_catalog["torrents"] = [{"id": 101, "anime_id": 42, "name": "Example - 02-03 [Group] 1080p", "episode_start": 2, "episode_end": 3}]
+    native_catalog["torrents"] = [{"id": 101, "anime_id": 42, "name": f"Example - 02-03 {suffix}", "episode_start": 2, "episode_end": 3}]
     replies["/search"] = httpx.Response(200, json=native_catalog)
     info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
     info.update({b"source": b"ANIMEZ", b"entropy": 17})
@@ -1684,7 +1696,7 @@ def test_versioned_batch_bounds_are_parsed_without_metadata(separator):
     assert not row.get("coverage_uncertain")
 
 
-@pytest.mark.parametrize("suffix", [" / 04", " & 04", "+04", " 04", " ~ ?", "v2 plus 04", " [~ 04]", "x04", "-04-06"])
+@pytest.mark.parametrize("suffix", [" / 04", " & 04", "+04", " 04", " ~ ?", "v2 plus 04", " [~ 04]", "x04", "-04-06", " [Group] [Ep04]", " [1080p] + ?", " (2026) [RAW] / 04"])
 def test_unparsed_episode_continuation_requires_review(native_job, suffix):
     from src.slot_rules.trackers.animez import conflicts
 
@@ -1697,7 +1709,15 @@ def test_unparsed_episode_continuation_requires_review(native_job, suffix):
 @pytest.mark.parametrize("season", ["S01", 1])
 @pytest.mark.parametrize(
     "folder, filename",
-    [("Example", "Example.S02E0{}.mkv"), ("Example 2nd Season", "0{}.mkv"), ("Example", "Example 3rd Season - 0{}.mkv")],
+    [
+        ("Example", "Example.S02E0{}.mkv"),
+        ("Example 2nd Season", "0{}.mkv"),
+        ("Example", "Example 3rd Season - 0{}.mkv"),
+        ("Example 2ndSeason", "0{}.mkv"),
+        ("Example S1-S2 [Group]", "0{}.mkv"),
+        ("Example Season 1 + 2 [1080p]", "0{}.mkv"),
+        ("Example S01 & 02 [Group]", "0{}.mkv"),
+    ],
 )
 async def test_wrong_season_complete_rejected_before_draft(job, native_job, native_tracker, native_catalog, animez_transport, season, folder, filename):
     _, requests, replies, _ = animez_transport
@@ -1710,7 +1730,7 @@ async def test_wrong_season_complete_rejected_before_draft(job, native_job, nati
     info.update({b"name": folder.encode(), b"files": [{b"path": [filename.format(episode).encode()], b"length": 6} for episode in (1, 2)]})
     write(job / "BASE.torrent", info)
     preview = await native_tracker.get_payload_preview(native_job)
-    assert "claimed season" in preview.find("name").note
+    assert "claimed season" in preview.find("name").note or any("claimed season" in check for check in native_job.animez_review["unresolved"])
     assert not await native_tracker.upload(native_job)
     assert "claimed season" in native_job.tracker_status["ANIMEZ"]["status_message"]
     assert all(request.method == "GET" for request in requests)
@@ -1912,17 +1932,51 @@ def test_punctuation_cannot_expose_announce_paths(wrapper, path, caplog):
     assert "tracker.example" in caplog.text
 
 
-@pytest.mark.parametrize("closing", ["[/red]", "[/bold yellow]", "`", "|", "*", "**", "_", "__", "~~"])
+@pytest.mark.parametrize("closing", ["[/red]", "[/bold yellow]", "`", "|", "*", "**", "_", "__", "~~", ")"])
 @pytest.mark.parametrize("path", ["announce/{secret}", "{secret}/announce", "{secret}/announce.php"])
 def test_announce_redaction_preserves_formatting(closing, path, caplog):
     canary = "synthetic_private*opaque~marker"
-    opening = closing.replace("[/", "[")
+    opening = "(" if closing == ")" else closing.replace("[/", "[")
     message = f"{opening}https://tracker.example/{path.format(secret=canary)}{closing} next"
     expected = f"{opening}https://tracker.example/[REDACTED]{closing} next"
     logger.info("Tracker %s", message)
     assert caplog.records[-1].getMessage() == f"Tracker {expected}"
     assert redact_announces(message) == expected
     assert Redaction.redact_value(message) == expected
+    assert render(caplog.records[-1].getMessage()).plain == render(f"Tracker {expected}").plain
+
+
+@pytest.mark.parametrize("path", ["synthetic_marker/announce", "announce/synthetic_marker", "synthetic_marker/announce.php", "announce?passkey=synthetic_marker"])
+def test_announce_redaction_preserves_adjacent_rich_tags(path, caplog):
+    message = f"[red]https://tracker.example/{path}[bold]![/bold][/red]"
+    expected = "[red]https://tracker.example/[REDACTED][bold]![/bold][/red]"
+    logger.info("%s", message)
+    assert redact_announces(message) == Redaction.redact_value(message) == caplog.records[-1].getMessage() == expected
+    rendered = render(caplog.records[-1].getMessage())
+    assert rendered.plain == "https://tracker.example/[REDACTED]!"
+    assert any(span.style == "bold" and rendered.plain[span.start : span.end] == "!" for span in rendered.spans)
+
+
+@pytest.mark.parametrize(
+    "url, safe",
+    [
+        ("/announce?passkey=synthetic_marker", "/announce?passkey=[REDACTED]"),
+        ("http://tracker.example/announce/synthetic_marker", "http://tracker.example/[REDACTED]"),
+        ("udp://[::1]:80/synthetic_marker/announce", "udp://[::1]:80/[REDACTED]"),
+    ],
+)
+def test_announce_redaction_handles_url_forms(url, safe, caplog):
+    message = f"[red]{url}[bold]![/bold][/red]"
+    logger.info("%s", message)
+    assert redact_announces(message) == Redaction.redact_value(message) == caplog.records[-1].getMessage() == f"[red]{safe}[bold]![/bold][/red]"
+    assert render(caplog.records[-1].getMessage()).plain == f"{safe}!"
+
+
+@pytest.mark.parametrize("message", ["src/announce_url.py:17", "src/announce.py:17", "https://docs.example/announce_url.py:17"])
+def test_announce_redaction_preserves_source_paths(message, caplog):
+    logger.info("Tracker %s", message)
+    assert redact_announces(message) == Redaction.redact_value(message) == message
+    assert caplog.records[-1].getMessage() == render(caplog.records[-1].getMessage()).plain == f"Tracker {message}"
 
 
 def test_announce_redaction_keeps_adjacent_table_cells(caplog):
@@ -2006,7 +2060,7 @@ def test_mixed_folder_and_file_seasons_are_rejected(job):
         prepare(job, **RECORD, complete=True, episode_count=2)
 
 
-@pytest.mark.parametrize("folder", ["Example Final Season", "Example Season 1-2", "Example Season 1 - 2", "Example Season - 01"])
+@pytest.mark.parametrize("folder", ["Example Final Season", "Example Season 1-2", "Example Season 1 - 2", "Example Season - 01", "Example Season 1 - 2 [Group]"])
 def test_ambiguous_season_folder_requires_review(job, folder):
     update(job, season="S01", tv_pack=True, episode="E01-E02")
     pack(job, 1, 2)

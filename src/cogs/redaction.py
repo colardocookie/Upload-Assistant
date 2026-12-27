@@ -40,25 +40,32 @@ class PathAwareEncoder(json.JSONEncoder):
         return super().default(o)
 
 
-# Announce paths may carry an opaque credential on either side of /announce.
+# Require a URL origin so that source paths containing "announce" are left
+# intact. A Rich tag can start immediately after either kind of announce URL.
 _ANNOUNCE_PATH = re.compile(
-    r"""(?:(?P<scheme>https?|udp)://(?:[^/\s"'<>]*@)?(?P<host>[^/\s"'<>]+))?"""
-    r"""/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>)\]},.;:!`|*_~]|\[/|$)"""
-    r"""(?:[/?#](?:(?!\[/)[^\s"'<>`|])*)?""",
+    r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[`|]*@)?(?P<host>\[[\da-f:.]+\](?::\d+)?|[^/\s"'<>?#\[\]`|]+)"""
+    r"""/(?:[^/\s"'<>?#\[`|]+/)*announce(?:\.php)?(?=_*(?:[/?#\s"'<>)\[\]},.;:!`|*~]|$))"""
+    r"""(?:[/?#][^\s"'<>\[`|]*)?""",
     re.I,
 )
+_PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[`|]+""", re.I)
 
 
 def redact_announces(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        origin = f"{match['scheme']}://{match['host']}" if match["scheme"] else ""
+        origin = f"{match['scheme']}://{match['host']}"
         # Underscores, stars and tildes can also occur inside a credential.
         # Preserve only trailing markup, never split the token at them.
         path = match[0]
         trailing = path[len(path.rstrip(")]},.;:!*_~")) :]
         return origin + "/[REDACTED]" + trailing
 
-    return _ANNOUNCE_PATH.sub(replace, text) if "announce" in text.lower() else text
+    if "announce" in text.lower():
+        text = _ANNOUNCE_PATH.sub(replace, text)
+    # A named query parameter is explicit even when only a relative URL was logged.
+    if "?" in text or "&" in text:
+        text = _PRIVATE_QUERY.sub(r"\1[REDACTED]", text)
+    return text
 
 
 class Redaction:
@@ -147,8 +154,6 @@ class Redaction:
             val = redact_announces(val)
             # Redact content between /proxy/ and /api (e.g. /proxy/<secret>/api)
             val = re.sub(r"(?<=/proxy/)[^/]+(?=/api)", "[REDACTED]", val)
-            # Redact query params like ?passkey=... or &token=...
-            val = re.sub(r"([?&](passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&]+", r"\1[REDACTED]", val, flags=re.I)
             # Redact long hex or base64-like strings (common for tokens)
             val = re.sub(r"\b[a-fA-F0-9]{32,}\b", lambda match: match.group(0) if match.group(0).lower() in kept else "[REDACTED]", val)
         return val

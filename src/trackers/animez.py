@@ -487,11 +487,12 @@ def classify_video(filename: str) -> tuple[str, int | None, int | None]:
 # The spaced dash in "2nd Season - 01" introduces the episode.
 _SEASON_LABEL = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"(?P<ordinal>\d{1,3})(?:st|nd|rd|th)[ ._-]+Season"
+    r"(?P<ordinal>\d{1,3})(?:st|nd|rd|th)[ ._-]*Season"
     r"|(?:S|Season(?:[ ._]*|-))(?P<number>\d{1,3})(?:E\d+(?:v\d+)?)?"
     r"|Seasons?)(?=[\W_]|$)",
     re.I,
 )
+_SEASON_CONTINUATION = re.compile(r"\s*(?:[-~&+\u2010-\u2015\u2212]|to\b|and\b)\s*(?:S(?:eason\s*)?)?\d{1,3}(?=[\W_]|$)", re.I)
 
 
 def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
@@ -513,14 +514,17 @@ def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool,
     if meta.tv_pack:
         # Some releases use bare episode numbers inside season folders.
         ambiguous = False
-        for path in (info[b"name"].decode(), *groups["episodes"]):
+        for index, path in enumerate((info[b"name"].decode(), *groups["episodes"])):
             for label in _SEASON_LABEL.finditer(path):
                 if value := label["ordinal"] or label["number"]:
                     seasons.add(int(value))
                 else:
                     ambiguous = True
                 suffix = path[label.end() :]
-                if re.match(r"[-~\u2013\u2014]\d", suffix) or re.match(r"\s*[-~&+\u2013\u2014]\s*\d+(?:/|$)", suffix):
+                # A spaced dash can introduce the episode in the filename,
+                # but the same syntax in a folder may declare two seasons.
+                episode_suffix = index > 0 and "/" not in suffix and re.match(r"\s+-\s+\d", suffix)
+                if not episode_suffix and _SEASON_CONTINUATION.match(suffix):
                     ambiguous = True
         claimed = re.fullmatch(r"S?(\d+)", str(meta.season or meta.season_int or "").strip(), re.I)
         if seasons and ((claimed and seasons != {int(claimed[1])}) or (meta.season_int and seasons != {int(meta.season_int)})):

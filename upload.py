@@ -1578,13 +1578,7 @@ async def _handle_edit_confirmation_loop(
         editargs_tracking = next_editargs
         if not meta.trackers:
             meta.trackers = previous_trackers
-        if isinstance(meta.trackers, str):
-            if "," in meta.trackers:
-                meta.trackers = [t.strip().upper() for t in meta.trackers.split(",")]
-            else:
-                meta.trackers = [meta.trackers.strip().upper()]
-        else:
-            meta.trackers = [t.strip().upper() for t in meta.trackers if t]
+        meta.trackers = Meta.resolve_trackers(meta.trackers, meta.trackers_remove)
         logger.debug(f"Trackers list during edit process: {meta.trackers}")
         meta.edit = True
         try:
@@ -2296,19 +2290,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
     parser: Any = Args(config)
     helper: Any = UploadHelper(config)
 
-    raw_trackers: list[str] | str = meta.trackers
-    if isinstance(raw_trackers, list):
-        raw_trackers_list = raw_trackers
-        trackers = [t.strip().upper() for t in raw_trackers_list if t.strip()]
-    else:
-        trackers = [t.strip().upper() for t in raw_trackers.split(",") if t.strip()] if raw_trackers != "" else []
-    meta.trackers = trackers
-
-    if isinstance(meta.trackers_remove, str) and meta.trackers_remove:
-        remove_list = [t.strip().upper() for t in meta.trackers_remove.split(",")]
-        for tracker in remove_list:
-            if tracker in meta.trackers:
-                meta.trackers.remove(tracker)
+    meta.trackers = Meta.resolve_trackers(meta.trackers, meta.trackers_remove)
     _restrict_to_retry_trackers(meta)
 
     # The category is final after gather_prep.  Remove incompatible trackers

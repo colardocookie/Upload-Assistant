@@ -14,13 +14,19 @@ _EPISODE_LABEL = re.compile(
     rf"(?:\s-\s+E?|S\d+E|\bE)(\d{{1,6}})(?:v\d+)?(?:\s*{_RANGE_SEPARATOR}\s*E?(\d{{1,6}})(?:v\d+)?)?(?=$|[\W_]|[a-z]+\d)",
     re.I,
 )
+_RELEASE_METADATA = re.compile(
+    r"\(\d{4}\)|\[(?:HDR10\+?|DV|HLG|\d{3,4}p|10-bit|Dual Audio|Multi Audio|English Dubbed|RAW)\]"
+    r"|\[(?!(?:Ep(?:isode)?s?|E|S|x|v)[._-]?\d)[a-z][\w.-]*\]"
+    r"|\b(?:\d{3,4}p|[xh]\.?26[45])\b",
+    re.I,
+)
 
 
 def _unparsed_continuation(tail: str) -> bool:
-    # A partial match must not turn a list or an unfamiliar range into a
-    # disjoint single. Stop at ordinary year, group and technical metadata.
-    continuation = re.split(r"\(\d{4}\)|\[(?:[a-z][\w.-]*|10-bit)\]|\b(?:\d{3,4}p|[xh]\.?26[45])\b", tail, maxsplit=1, flags=re.I)[0]
-    return bool(re.match(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|through\b|thru\b)", continuation, re.I) or re.search(r"\d", continuation))
+    # Metadata can interrupt an episode list. Keep bracketed episode labels
+    # and inspect the entire remainder, including anything after a group tag.
+    continuation = _RELEASE_METADATA.sub(" ", tail)
+    return bool(re.match(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|\+(?!\s*(?:Specials|Extras)\b)|through\b|thru\b)", continuation, re.I) or re.search(r"\d", continuation))
 
 
 def _number(value: object) -> int | None:

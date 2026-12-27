@@ -282,17 +282,7 @@ class TrackerSetup:
         meta.trackers = supported_trackers
 
     def trackers_enabled(self, meta: Meta) -> list[str]:
-        trackers_value = meta.trackers if meta.trackers is not None else self.config["TRACKERS"]["default_trackers"]
-
-        if isinstance(trackers_value, str):
-            trackers_list = trackers_value.split(",")
-        elif isinstance(trackers_value, list):
-            trackers_list = [str(s) for s in cast(list[Any], trackers_value)]
-        else:
-            trackers_list = []
-
-        trackers = [Meta.canonical_tracker_name(str(s).strip()) for s in trackers_list]
-        meta.trackers = trackers
+        meta.trackers = Meta.resolve_trackers(meta.trackers, meta.trackers_remove, defaults=self.config.get("TRACKERS", {}).get("default_trackers"))
 
         self.filter_unsupported_trackers(meta)
 

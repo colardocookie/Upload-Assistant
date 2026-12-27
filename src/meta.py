@@ -1,10 +1,10 @@
 # Upload Assistant © 2026 Audionut & wastaken7 — Licensed under UAPL v1.0
 """Custom Meta class to support attribute access on metadata."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from src.app_paths import STATE_DIR
 
@@ -807,6 +807,23 @@ class Meta:
         """Return the canonical tracker name for an accepted alias."""
         normalized_name = tracker_name.upper()
         return _TRACKER_ID_ALIASES.get(normalized_name, normalized_name)
+
+    @classmethod
+    def resolve_trackers(cls, selected: object, trackers_remove: str | bool = False, *, defaults: object = ()) -> list[str]:
+        """Resolve a selection in order. Only None requests the configured defaults."""
+        values = defaults if selected is None else selected
+        if isinstance(values, str):
+            values = values.split(",")
+        if not isinstance(values, Iterable):
+            return []
+        removed: set[str] = {cls.canonical_tracker_name(name.strip()) for name in trackers_remove.split(",")} if isinstance(trackers_remove, str) else set()
+        names = (cls.canonical_tracker_name(value.strip()) for value in cast(Iterable[object], values) if isinstance(value, str) and value.strip())
+        return list(dict.fromkeys(name for name in names if name not in removed))
+
+    def trackers_for_prep(self, config: Mapping[str, Any]) -> list[str]:
+        """An empty list after exclusions must not bring defaults back on a later pass."""
+        selected = self.trackers if self.trackers or self.requested_trackers is not None else None
+        return self.resolve_trackers(selected, self.trackers_remove, defaults=config.get("TRACKERS", {}).get("default_trackers"))
 
     def get_tracker_id(self, tracker_name: str) -> str | None:
         """Return the known torrent ID for a tracker."""
