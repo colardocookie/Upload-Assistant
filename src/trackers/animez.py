@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
@@ -53,6 +53,7 @@ class AnimeZReleaseReview(TypedDict):
     episodes: str | None
     manual_checks: list[str]
     unresolved: list[str]
+    warnings: NotRequired[list[str]]
     resolution: str
     ua_source: str
     ua_type: str
@@ -238,12 +239,51 @@ def select_screenshots(job: Path, meta: Meta) -> list[str]:
     return selected
 
 
-def _detected_language_tags(meta: Meta, text_languages: list[str | None], checks: list[str]) -> list[str]:
+_COMMENTARY_AUDIO = re.compile(
+    r"\b(?:commentary|comm\.?|director'?s?\s+comm\w*|cast\s+comm\w*|staff\s+comm\w*|audio\s+description|descriptive|visual(?:ly)?\s+impair\w*)\b",
+    re.I,
+)
+
+
+def _is_commentary_audio(track: Mapping[str, str]) -> bool:
+    title = track.get("title", "")
+    service = track.get("service kind", "").strip().lower()
+    return service in {"c", "commentary", "vi", "visually impaired"} or bool(_COMMENTARY_AUDIO.search(title))
+
+
+def _mediainfo_sections(meta: Meta, report: Path | None, *, require_report: bool = False) -> list[tuple[str, dict[str, str]]]:
+    if report is not None and (require_report or report.is_file()):
+        return parse_mediainfo_text(report.read_text(encoding="utf-8-sig"))
+    return _mediainfo_sections_from_meta(meta)
+
+
+def main_audio_languages(meta: Meta, report: Path | None = None) -> list[str] | str | None:
+    """Exclude commentary/descriptive audio tracks when MediaInfo identifies them alongside main audio."""
+    try:
+        sections = _mediainfo_sections(meta, report, require_report=False)
+    except OSError:
+        return meta.audio_languages
+    tracks = [fields for kind, fields in sections if kind == "audio"]
+    main_tracks = [track for track in tracks if not _is_commentary_audio(track)]
+    if main_tracks and len(main_tracks) < len(tracks):
+        languages = [lang for track in main_tracks if (lang := track.get("language", "").strip())]
+        if languages:
+            return list(dict.fromkeys(languages))
+    return meta.audio_languages
+
+
+def _detected_language_tags(
+    meta: Meta,
+    text_languages: list[str | None],
+    checks: list[str],
+    *,
+    audio_override: list[str | None] | None = None,
+) -> list[str]:
     def codes(values: list[str] | str | None) -> set[str | None]:
         items = [values] if isinstance(values, str) else values or []
         return {language_code(part.strip()) for item in items for part in item.split(",")}
 
-    audio = codes(meta.audio_languages)
+    audio = {language_code(value) for value in audio_override} if audio_override is not None else codes(meta.audio_languages)
     subs = codes(meta.subtitle_languages) | {language_code(value) for value in text_languages}
     if meta.hardcoded_subs:
         subs.add(language_code(meta.hardcoded_subs_language))
@@ -298,6 +338,8 @@ def _mediainfo_sections_from_meta(meta: Meta) -> list[tuple[str, dict[str, str]]
             ("BitRate", "bit rate"),
             ("HDR_Format", "hdr format"),
             ("Language", "language"),
+            ("Title", "title"),
+            ("ServiceKind", "service kind"),
         ):
             value = track.get(source)
             if isinstance(value, (str, int, float)) and str(value).strip():
@@ -350,8 +392,10 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
         checks.append("Confirm 8-bit or 10-bit video.")
     elif depth not in {"8", "10"}:
         raise ValueError("AnimeZ requires 8-bit or 10-bit video")
+    main_tracks = [track for track in tracks if not _is_commentary_audio(track)] or tracks
+    commentary_excluded = len(main_tracks) < len(tracks)
     truehd = ac3 = False
-    for track in tracks:
+    for track in main_tracks:
         fmt = track.get("format", "").upper()
         if not fmt:
             checks.append("Confirm audio codecs and AC-3 compatibility for TrueHD.")
@@ -366,9 +410,10 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
             raise ValueError("Audio below 128 kb/s requires WEB-DL")
     if truehd and not ac3:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
-    if len(tracks) > 1:
+    if len(main_tracks) > 1:
         checks.append("Confirm an original-language track and any remux track limits.")
-    tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
+    audio_override = [track.get("language") for track in main_tracks] if commentary_excluded else None
+    tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks, audio_override=audio_override)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
     if "HDR10+" in hdr:
         tags.append("HDR10+")
@@ -654,11 +699,17 @@ def prepare(
         extras=extras,
         require_report=not preview or report.is_file(),
     )
+    checks = review.unresolved
+    warnings: list[str] = []
     if complete and format_name != "MOVIE" and ((review.coverage and int(review.coverage.split("-")[0]) != 1) or (episode_count and review.expected_files != episode_count)):
         raise ValueError("Complete requires the entire catalog episode range starting at episode 1")
-    if episode_count and airing == "finished" and review.coverage and int(review.coverage.split("-")[-1]) > episode_count:
-        raise ValueError(f"Episode range {review.coverage} exceeds finished AnimeZ catalog entry ({episode_count} episodes)")
-    checks = review.unresolved
+    if episode_count and airing == "finished" and review.coverage:
+        start_ep, *end_eps = map(int, review.coverage.split("-"))
+        end_ep = end_eps[0] if end_eps else start_ep
+        if end_ep > episode_count:
+            warnings.append(f"Episode range {review.coverage} exceeds finished AnimeZ catalog entry ({episode_count} episodes) — episodes do not line up.")
+        elif meta.tv_pack and not complete and (start_ep > 1 or end_ep < episode_count):
+            warnings.append(f"Episode range {review.coverage} has fewer episodes than the finished AnimeZ catalog entry ({episode_count} episodes) — episodes do not line up.")
     if format_name in {"SPECIAL", "MUSIC"}:
         checks.append("Confirm that this special content is eligible under the selected catalog entry.")
     if meta.tv_pack and airing != "finished":
@@ -691,13 +742,14 @@ def prepare(
         "files_stamp": files_stamp,
         "files": files,
         "unresolved": checks,
+        "warnings": warnings,
         "anime_id": anime_id,
         "mal_id": mal_id,
         "name": review.name,
         "format": format_name,
         "collection": review.collection,
         "episodes": review.coverage,
-        "manual_checks": list(dict.fromkeys(review.checks + checks)),
+        "manual_checks": list(dict.fromkeys(review.checks + checks + warnings)),
         "resolution": meta.resolution,
         "ua_source": meta.source,
         "ua_type": meta.type,

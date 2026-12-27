@@ -35,6 +35,7 @@ from src.trackers.animez import (
     MissingScreenshotsError,
     classify_video,
     language_tags,
+    main_audio_languages,
     make_candidate,
     media_tags,
     prepare,
@@ -594,11 +595,8 @@ class _PreviewResolution:
 
 
 def _preview_display_name(resolution: _PreviewResolution) -> str | None:
-    if resolution.confirmed:
+    if resolution.confirmed or resolution.blocked:
         return resolution.name or None
-    if resolution.blocked:
-        reason = resolution.note or "Upload blocked by AnimeZ rules"
-        return f"[Blocked: {reason}] {resolution.name}" if resolution.name else f"[Blocked: {reason}]"
     return f"{PROVISIONAL_PREFIX}{resolution.name}" if resolution.name else None
 
 
@@ -804,7 +802,7 @@ async def _language_ids(
     for value, title in options.items():
         if code := _language_key(title):
             codes.setdefault(code, []).append(int(value))
-    source = meta.subtitle_languages if subtitle else meta.audio_languages
+    source = meta.subtitle_languages if subtitle else main_audio_languages(meta, _report_path(meta))
     strings = [source] if isinstance(source, str) else source or []
     languages = [word.strip() for item in strings for word in item.split(",") if word.strip()]
     if subtitle and meta.hardcoded_subs and meta.hardcoded_subs_language:
@@ -884,6 +882,10 @@ class AnimeZTracker:
             raise TrackerRuleError("AnimeZ upload support requires a video release with a supported progressive resolution")
         if meta.mal_id <= 0:
             raise TrackerRuleError("AnimeZ needs a matching MyAnimeList ID; select it during prep or use --mal")
+        try:
+            media_tags(meta, _report_path(meta), [], require_report=False)
+        except ValueError as error:
+            raise TrackerRuleError(str(error)) from None
         return True
 
     async def _catalog(self, client: AnimeZ, meta: Meta) -> tuple[list[AnimeZRecord], dict[str, Any]]:
@@ -1059,6 +1061,7 @@ class AnimeZTracker:
                 prepare, Path(meta.base_dir) / "tmp" / meta.uuid, **selection, meta=meta, preview=True, previous=cast(AnimeZReleaseReview, meta.animez_review)
             )
         except (OSError, ValueError) as error:
+            logger.info(f"[bold red]ANIMEZ: {error}[/bold red]")
             formatted, _ = self._provisional_for_record(meta, record, selection["title"], selection.get("episodes") or "")
             return _PreviewResolution(name=formatted, confirmed=False, blocked=True, note=str(error), record=record)
         review["catalog"] = asdict(record)
@@ -1171,7 +1174,7 @@ class AnimeZTracker:
             {
                 "resolution": _answer(meta, "animez.resolution") or meta.resolution,
                 "rip_type": _answer(meta, "animez.rip_type") or _rip_type(meta),
-                "audio": _answer(meta, "animez.languages") or meta.audio_languages,
+                "audio": _answer(meta, "animez.languages") or main_audio_languages(meta, _report_path(meta)),
                 "subtitles": _answer(meta, "animez.subtitles") if _answer(meta, "animez.subtitles") is not None else meta.subtitle_languages,
             }
         )
@@ -1317,7 +1320,11 @@ class AnimeZTracker:
                 review = await self._review(job, meta, selection)
                 if meta.animez_review and review["name"] != meta.animez_review["name"]:
                     raise AnimeZUploadError("AnimeZ release name changed. Review and confirm the release again")
+                for warning in review.get("warnings", []):
+                    logger.info(f"[bold red]ANIMEZ: Warning — {warning}[/bold red]")
                 if review["unresolved"]:
+                    for warning in review["unresolved"]:
+                        logger.info(f"[bold red]ANIMEZ: Warning — {warning}[/bold red]")
                     checks = " ".join(review["unresolved"])
                     if not is_interactive(meta) or not await ask(
                         meta,

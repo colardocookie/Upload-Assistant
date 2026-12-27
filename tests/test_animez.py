@@ -849,31 +849,41 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
     ambiguous_preview = await native_tracker.get_payload_preview(native_job)
     assert ambiguous_preview.name == "[Provisional] Example - 00 (2026) [Group]"
 
-    # Rule rejection (finished TV single): surface the exact block reason instead of [Provisional].
+    # Rule rejection (finished TV single): keep the normal title in the naming section and record the block reason.
     finished = {"animes": [{**native_catalog["animes"][0], "status": "finished"}], "torrents": []}
     replies["/search"] = httpx.Response(200, json=finished)
     finished_preview = await native_tracker.get_payload_preview(native_job)
-    assert finished_preview.name == "[Blocked: Finished TV requires a full season or series pack] Example - 00 (2026) [Group]"
+    assert finished_preview.name == "Example - 00 (2026) [Group]"
     assert finished_preview.find("provisional_name") is None
     blocked_reason = finished_preview.find("blocked_reason")
     assert blocked_reason is not None and "Finished TV" in str(blocked_reason.value)
     finished_name = finished_preview.find("name")
     assert finished_name is not None and finished_name.kind == "deferred" and "Finished TV" in finished_name.note
 
-    # Rule rejection (multi-cour pack exceeding finished catalog episode count): surface exact range & count.
+    # Episode mismatch (too many or too few episodes vs finished catalog entry): keep normal clean title, surface warning.
     native_job.tv_pack = True
     native_job.episode = "01-25"
+    pack(job, 1, 25)
     cour_split = {"animes": [{**native_catalog["animes"][0], "status": "finished", "episodes": 12}], "torrents": []}
     replies["/search"] = httpx.Response(200, json=cour_split)
     cour_name = await native_tracker.get_name(native_job)
-    assert cour_name == "[Blocked: Episode range 01-25 exceeds finished AnimeZ catalog entry (12 episodes)] Example (Season 02) - 01-25 (2026) [Group]"
+    assert cour_name == "Example (Season 02) - 01-25 (2026) [Group]"
     cour_preview = await native_tracker.get_payload_preview(native_job)
     assert cour_preview.name == cour_name
     assert cour_preview.find("provisional_name") is None
-    cour_reason = cour_preview.find("blocked_reason")
-    assert cour_reason is not None and "01-25" in str(cour_reason.value) and "12 episodes" in str(cour_reason.value)
+    assert any("01-25" in item and "12 episodes" in item and "do not line up" in item for item in native_job.animez_review["warnings"])
+
+    native_job.episode = "01-10"
+    pack(job, 1, 10)
+    native_job.animez_review = {}
+    short_name = await native_tracker.get_name(native_job)
+    assert short_name == "Example (Season 02) - 01-10 (2026) [Group]"
+    assert any("01-10" in item and "fewer episodes" in item and "do not line up" in item for item in native_job.animez_review["warnings"])
+
     native_job.tv_pack = False
     native_job.episode = "00"
+    native_job.animez_review = {}
+    write(job / "BASE.torrent", {b"name": b"Example.mkv", b"piece length": 16384, b"pieces": b"0" * 20, b"length": 1})
 
     # Missing MediaInfo file during preview: falls back to meta.mediainfo without hiding the title.
     (job / "MEDIAINFO_CLEANPATH.txt").unlink()
@@ -3079,3 +3089,38 @@ async def test_modified_torrent_still_blocks_animez_upload(job: Path, native_job
         assert await native_tracker.upload(native_job) is False
     assert "release files changed" in native_job.tracker_status["ANIMEZ"]["status_message"].lower()
     assert not any(req.method == "POST" for req in requests)
+
+
+def test_commentary_audio_excluded_from_bitrate_and_dual_audio(job: Path, native_job: Meta, native_tracker: AnimeZTracker):
+    """Low-bitrate commentary audio must not fail the 128 kb/s rule or count toward [Dual Audio]."""
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nComplete name : Example.mkv\n\n"
+        "Video\nFormat : HEVC\nBit depth : 10 bits\n\n"
+        "Audio #1\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : Japanese\n\n"
+        "Audio #2\nFormat : AAC\nBit rate : 96.0 kb/s\nLanguage : English\nTitle : Staff Commentary\n\n"
+        "Text\nLanguage : English\n",
+        encoding="utf-8",
+    )
+    native_job.type = "ENCODE"
+    native_job.audio_languages = ["Japanese", "English"]
+    native_job.subtitle_languages = ["English"]
+    native_job.original_language = "ja"
+
+    assert native_tracker.get_additional_checks(native_job) is True
+    review = prepare(job, **RECORD, meta=native_job, preview=True)
+    assert "[Dual Audio]" not in review["name"]
+    assert "[RAW]" not in review["name"]
+
+
+def test_low_bitrate_main_audio_skips_animez_in_additional_checks(job: Path, native_job: Meta, native_tracker: AnimeZTracker):
+    """Non-commentary audio below 128 kb/s on non-WEB-DL must skip AnimeZ cleanly via TrackerRuleError."""
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nComplete name : Example.mkv\n\n"
+        "Video\nFormat : HEVC\nBit depth : 10 bits\n\n"
+        "Audio\nFormat : AAC\nBit rate : 96.0 kb/s\nLanguage : Japanese\n\n"
+        "Text\nLanguage : English\n",
+        encoding="utf-8",
+    )
+    native_job.type = "ENCODE"
+    with pytest.raises(TrackerRuleError, match="128 kb/s"):
+        native_tracker.get_additional_checks(native_job)
