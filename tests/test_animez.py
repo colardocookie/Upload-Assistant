@@ -3124,3 +3124,67 @@ def test_low_bitrate_main_audio_skips_animez_in_additional_checks(job: Path, nat
     native_job.type = "ENCODE"
     with pytest.raises(TrackerRuleError, match="128 kb/s"):
         native_tracker.get_additional_checks(native_job)
+
+
+@pytest.mark.asyncio
+async def test_radio_and_dynamic_collection_type_do_not_prompt(job: Path, native_job: Meta, native_tracker: AnimeZTracker):
+    """Radio-button or JS-populated collection_type controls must resolve automatically without prompting."""
+    from bs4 import BeautifulSoup
+
+    from src.trackers.AVISTAZ.animez import _parse_form
+
+    html = (
+        '<form action="/torrents/73" method="post">'
+        '<input type="hidden" name="_token" value="tok">'
+        '<input type="hidden" name="_method" value="PATCH">'
+        '<select name="format"><option value="TV">TV</option></select>'
+        '<select name="resolution"><option value="1080p">1080p</option></select>'
+        '<select name="rip_type"><option value="WEB-DL">WEB-DL</option></select>'
+        '<label><input type="radio" name="collection_type" value="single"> Single</label>'
+        '<label><input type="radio" name="collection_type" value="batch"> Batch</label>'
+        '<label><input type="radio" name="collection_type" value="complete"> Complete</label>'
+        '<select name="languages[]"><option value="1">Japanese</option></select>'
+        '<select name="subtitles[]"><option value="2">English</option></select>'
+        "</form>"
+    )
+    form = _parse_form(BeautifulSoup(html, "html.parser").find("form"), "tok")
+    assert form.options["collection_type"] == {"single": "Single", "batch": "Batch", "complete": "Complete"}
+
+    # Even if collection_type is an empty JS-populated input/select on the editor, known wire values resolve automatically.
+    js_html = (
+        '<form action="/torrents/73" method="post">'
+        '<input type="hidden" name="_token" value="tok">'
+        '<input type="hidden" name="_method" value="PATCH">'
+        '<select name="format"><option value="TV">TV</option></select>'
+        '<select name="resolution"><option value="1080p">1080p</option></select>'
+        '<select name="rip_type"><option value="WEB-DL">WEB-DL</option></select>'
+        '<input type="hidden" name="collection_type" value="">'
+        '<select name="languages[]"><option value="1">Japanese</option></select>'
+        '<select name="subtitles[]"><option value="2">English</option></select>'
+        "</form>"
+    )
+    js_form = _parse_form(BeautifulSoup(js_html, "html.parser").find("form"), "tok")
+    review = prepare(job, **RECORD, meta=native_job, preview=True)
+    native_job.unattended = True
+    fields = await native_tracker._fields(native_job, review, js_form)
+    assert fields.collection_type == "single"
+
+
+def test_dual_audio_encode_does_not_prompt_for_remux_track_limits(job: Path, native_job: Meta):
+    """Standard dual-audio non-remux encodes with original language present need no eligibility prompt."""
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nComplete name : Example.mkv\n\n"
+        "Video\nFormat : HEVC\nBit depth : 10 bits\n\n"
+        "Audio #1\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : Japanese\n\n"
+        "Audio #2\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : English\n\n"
+        "Text\nLanguage : English\n",
+        encoding="utf-8",
+    )
+    native_job.type = "ENCODE"
+    native_job.audio_languages = ["Japanese", "English"]
+    native_job.subtitle_languages = ["English"]
+    native_job.original_language = "ja"
+
+    review = prepare(job, **RECORD, meta=native_job, preview=True)
+    assert "[Dual Audio]" in review["name"]
+    assert not any("remux track limits" in item for item in review["unresolved"])

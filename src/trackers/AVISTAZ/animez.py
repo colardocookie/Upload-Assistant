@@ -129,16 +129,34 @@ def _failure_detail(response: httpx.Response) -> str:
 def _parse_form(form: Tag, token: str) -> AnimeZUploadForm:
     controls: dict[str, str] = {}
     options: dict[str, dict[str, str]] = {}
+    labels_by_for: dict[str, str] = {}
+    for label in form.select("label[for]"):
+        target = label.get("for")
+        text = label.get_text(" ", strip=True)
+        if isinstance(target, str) and target.strip() and text:
+            labels_by_for[target.strip()] = text
     for control in form.select("select[name]:not([disabled]), input[name]:not([disabled])"):
         name = str(control["name"])
         key = name.removesuffix("[]")
         controls[key] = name
         if control.name == "select":
-            options[key] = {
-                value: option.get_text(strip=True)
-                for option in control.select("option[value]:not([disabled])")
-                if isinstance(value := option.get("value"), str) and value.strip()
-            }
+            parsed_options: dict[str, str] = {}
+            for option in control.select("option:not([disabled])"):
+                raw_value = option.get("value")
+                text = option.get_text(strip=True)
+                value = raw_value.strip() if isinstance(raw_value, str) else text
+                if value:
+                    parsed_options[value] = text or value
+            options[key] = parsed_options
+        elif str(control.get("type", "")).strip().lower() == "radio":
+            raw_value = control.get("value")
+            if isinstance(raw_value, str) and raw_value.strip():
+                value = raw_value.strip()
+                control_id = control.get("id")
+                label_text = labels_by_for.get(control_id.strip(), "") if isinstance(control_id, str) else ""
+                if not label_text and (parent_label := control.find_parent("label")) is not None:
+                    label_text = parent_label.get_text(" ", strip=True)
+                options.setdefault(key, {})[value] = label_text or value
     return AnimeZUploadForm(token, options, controls)
 
 
@@ -761,6 +779,8 @@ async def _select_wire(meta: Meta, key: str, label: str, suggested: str, options
             "choice" if options else "text",
             f"Choose the AnimeZ {label}" if options else f"Enter the AnimeZ form value for {label}",
             choices=choices_from(options),
+            default=suggested if not options and suggested else None,
+            hint=f"Expected value: {suggested}" if not options and suggested else "",
             tracker="ANIMEZ",
         ),
     )
@@ -1277,7 +1297,11 @@ class AnimeZTracker:
 
         resolution = await field_value("animez.resolution", "resolution", meta.resolution, "resolution")
         rip = await field_value("animez.rip_type", "rip type", _rip_type(meta), "rip_type")
-        collection_value = await field_value("animez.collection", "collection type", collection, "collection_type")
+        collection_options = form.options.get("collection_type", {})
+        if not collection_options and _answer(meta, "animez.collection") is None and collection in {"single", "batch", "complete"}:
+            collection_value = "" if defer_missing_options else collection
+        else:
+            collection_value = await field_value("animez.collection", "collection type", collection, "collection_type")
         format_value = await _select_wire(meta, "animez.format", "format", review["format"], form.options.get("format", {}))
         notes = meta.description_override or meta.description_inline
         group = (meta.tag or "").removeprefix("-").strip()

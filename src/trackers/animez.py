@@ -410,8 +410,8 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
             raise ValueError("Audio below 128 kb/s requires WEB-DL")
     if truehd and not ac3:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
-    if len(main_tracks) > 1:
-        checks.append("Confirm an original-language track and any remux track limits.")
+    if meta.type == "REMUX" and len(main_tracks) > 2:
+        checks.append("Confirm remux audio track limits.")
     audio_override = [track.get("language") for track in main_tracks] if commentary_excluded else None
     tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks, audio_override=audio_override)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
