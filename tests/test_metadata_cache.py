@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -217,3 +220,203 @@ def test_metadata_cache_get_or_fetch_deduplicates_concurrent_fetches(tmp_path):
         assert await cache.get_or_fetch("tmdb", "movie", "err", fetcher) == {"fetched": 2, "items": [1]}
 
     asyncio.run(run())
+
+
+def test_concurrent_fetches_never_await_a_foreign_loop(tmp_path):
+    cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache"}})
+
+    async def other_fetch():
+        return {"loop": "other"}
+
+    async def first_fetch():
+        other = await asyncio.to_thread(asyncio.run, cache.get_or_fetch("tmdb", "movie", "same", other_fetch))
+        assert other == {"loop": "other"}
+        return {"loop": "first"}
+
+    assert asyncio.run(cache.get_or_fetch("tmdb", "movie", "same", first_fetch)) == {"loop": "first"}
+
+
+def test_metadata_cache_leader_cancellation_does_not_poison_waiters(tmp_path, monkeypatch):
+    async def run():
+        clear_memory_cache()
+        cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+        started = asyncio.Event()
+        waiter_joined = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        flight_key = (asyncio.get_running_loop(), cache._l1_key("tmdb", "movie", "cancel-shared"))
+        real_shield = asyncio.shield
+
+        def tracking_shield(arg):
+            shielded = real_shield(arg)
+            inflight = metadata_cache_module._INFLIGHT.get(flight_key)
+            if inflight is not None and inflight.waiters >= 2:
+                waiter_joined.set()
+            return shielded
+
+        monkeypatch.setattr(asyncio, "shield", tracking_shield)
+
+        async def fetcher():
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return {"fetched": calls, "items": [1]}
+
+        leader = asyncio.create_task(cache.get_or_fetch("tmdb", "movie", "cancel-shared", fetcher))
+        await started.wait()
+
+        waiter = asyncio.create_task(cache.get_or_fetch("tmdb", "movie", "cancel-shared", fetcher))
+        await asyncio.wait_for(waiter_joined.wait(), timeout=1.0)
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        release.set()
+        assert await waiter == {"fetched": 1, "items": [1]}
+        assert calls == 1
+        assert flight_key not in metadata_cache_module._INFLIGHT
+
+        # Cancelling the sole caller cancels the underlying fetch and allows a clean retry.
+        sole_started = asyncio.Event()
+        sole_cancelled = asyncio.Event()
+        sole_calls = 0
+
+        async def sole_fetcher():
+            nonlocal sole_calls
+            sole_calls += 1
+            sole_started.set()
+            if sole_calls == 1:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    sole_cancelled.set()
+                    raise
+            return {"fetched": sole_calls}
+
+        sole = asyncio.create_task(cache.get_or_fetch("tmdb", "movie", "cancel-sole", sole_fetcher))
+        await sole_started.wait()
+        sole.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sole
+        await asyncio.wait_for(sole_cancelled.wait(), timeout=1.0)
+        assert await cache.get_or_fetch("tmdb", "movie", "cancel-sole", sole_fetcher) == {"fetched": 2}
+
+    asyncio.run(run())
+
+
+def test_metadata_cache_disk_lock_and_temp_files_for_relative_and_resolved_paths(tmp_path, monkeypatch):
+    async def run():
+        clear_memory_cache()
+        monkeypatch.chdir(tmp_path)
+        relative_cache = cache_for(Path(), {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+        resolved_cache = cache_for(tmp_path.resolve(), {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+
+        rel_key = relative_cache._l1_key("tmdb", "movie", "same-key")
+        res_key = resolved_cache._l1_key("tmdb", "movie", "same-key")
+        assert relative_cache._path("tmdb", "movie", "same-key") != resolved_cache._path("tmdb", "movie", "same-key")
+        assert rel_key == res_key
+        assert metadata_cache_module._disk_lock_for(rel_key) is metadata_cache_module._disk_lock_for(res_key)
+
+        await asyncio.gather(*((relative_cache if i % 2 == 0 else resolved_cache).set("tmdb", "movie", "same-key", {"v": i}) for i in range(12)))
+        cached = await resolved_cache.get("tmdb", "movie", "same-key")
+        assert isinstance(cached, dict) and isinstance(cached.get("v"), int)
+        cache_dir = tmp_path / "cache" / "tmdb" / "movie"
+        assert list(cache_dir.glob("*.tmp.*")) == []
+
+    asyncio.run(run())
+
+
+def test_metadata_cache_set_snapshots_value_before_worker_thread_mutation(tmp_path, monkeypatch):
+    async def run():
+        clear_memory_cache()
+        cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+        loop = asyncio.get_running_loop()
+        write_started = asyncio.Event()
+        allow_finish = threading.Event()
+        real_write = metadata_cache_module._write_disk_entry
+
+        def gated_write(path, serialized):
+            loop.call_soon_threadsafe(write_started.set)
+            assert allow_finish.wait(timeout=2.0)
+            return real_write(path, serialized)
+
+        monkeypatch.setattr(metadata_cache_module, "_write_disk_entry", gated_write)
+
+        payload = {"title": "Original", "tags": ["a"]}
+        set_task = asyncio.create_task(cache.set("tmdb", "movie", "snap", payload))
+        await asyncio.wait_for(write_started.wait(), timeout=2.0)
+
+        payload["title"] = "MutatedDuringWrite"
+        payload["tags"].append("mutated")
+        allow_finish.set()
+        await set_task
+
+        assert await cache.get("tmdb", "movie", "snap") == {"title": "Original", "tags": ["a"]}
+
+    asyncio.run(run())
+
+
+def test_metadata_cache_l1_invalidates_on_same_mtime_same_size_atomic_replace(tmp_path):
+    async def run():
+        clear_memory_cache()
+        cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+        await cache.set("tmdb", "movie", "atomic", {"v": "aaaa"})
+        assert await cache.get("tmdb", "movie", "atomic") == {"v": "aaaa"}
+
+        cache_file = next((tmp_path / "cache" / "tmdb" / "movie").glob("*.json"))
+        orig_stat = cache_file.stat()
+        orig_text = cache_file.read_text(encoding="utf-8")
+        new_text = orig_text.replace('"aaaa"', '"bbbb"')
+        assert len(new_text.encode("utf-8")) == orig_stat.st_size
+
+        replacement = cache_file.with_suffix(".replace.tmp")
+        replacement.write_text(new_text, encoding="utf-8")
+        os.utime(replacement, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        replacement.replace(cache_file)
+
+        new_stat = cache_file.stat()
+        assert new_stat.st_mtime_ns == orig_stat.st_mtime_ns
+        assert new_stat.st_size == orig_stat.st_size
+        assert (new_stat.st_ino, new_stat.st_ctime_ns) != (orig_stat.st_ino, orig_stat.st_ctime_ns)
+
+        assert await cache.get("tmdb", "movie", "atomic") == {"v": "bbbb"}
+
+    asyncio.run(run())
+
+
+def test_metadata_cache_inflight_thread_safe_across_concurrent_loops(tmp_path):
+    clear_memory_cache()
+    cache = cache_for(tmp_path, {"DEFAULT": {"metadata_cache_dir": "cache", "metadata_cache_default_ttl_hours": 1}})
+    worker_count = 6
+    barrier = threading.Barrier(worker_count)
+
+    async def fetch_value(worker_id: int, step: int) -> dict[str, int]:
+        await asyncio.sleep(0)
+        return {"worker": worker_id, "step": step}
+
+    def worker(worker_id: int) -> list[dict[str, int]]:
+        barrier.wait()
+        outputs: list[dict[str, int]] = []
+        for step in range(8):
+
+            async def run_one(cur_step: int = step) -> dict[str, int]:
+                key = f"k-{worker_id}-{cur_step}"
+                results = await asyncio.gather(
+                    cache.get_or_fetch("tmdb", "movie", key, lambda: fetch_value(worker_id, cur_step)),
+                    cache.get_or_fetch("tmdb", "movie", key, lambda: fetch_value(worker_id, cur_step)),
+                )
+                assert results[0] == results[1] == {"worker": worker_id, "step": cur_step}
+                return results[0]
+
+            outputs.append(asyncio.run(run_one()))
+        return outputs
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(worker, wid) for wid in range(worker_count)]
+        all_outputs = [future.result() for future in futures]
+
+    assert all(len(items) == 8 for items in all_outputs)
+    assert len(metadata_cache_module._INFLIGHT) == 0

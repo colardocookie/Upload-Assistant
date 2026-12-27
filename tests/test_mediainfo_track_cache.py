@@ -41,3 +41,17 @@ def test_mediainfo_track_caches_snake_case_lookup(monkeypatch):
     # Mutating to_data() must not corrupt the track's cached lookup.
     data["format"] = "MUTATED"
     assert track.format == "AVC"
+
+
+def test_mediainfo_track_key_collision_preserves_attr_first_wins_and_to_data_last_wins():
+    track_camel_first = MediaInfoTrack({"@type": "Audio", "BitRate": 100, "bit_rate": 200})
+    assert track_camel_first.bit_rate == 100
+    assert track_camel_first.to_data()["bit_rate"] == 200
+
+    track_snake_first = MediaInfoTrack({"@type": "Audio", "bit_rate": 200, "BitRate": 100})
+    assert track_snake_first.bit_rate == 200
+    assert track_snake_first.to_data()["bit_rate"] == 100
+
+    track_none_first = MediaInfoTrack({"@type": "Audio", "BitRate": None, "bit_rate": 200})
+    assert track_none_first.bit_rate is None
+    assert track_none_first.to_data()["bit_rate"] == 200

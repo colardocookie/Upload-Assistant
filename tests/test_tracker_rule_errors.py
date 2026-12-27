@@ -39,9 +39,10 @@ def _tracker_lines(caplog: pytest.LogCaptureFixture, name: str) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_rmc_known_year_after_2000_is_skipped_without_a_prompt(attended: None, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("category", ["MOVIE", ""])
+async def test_rmc_known_year_after_2000_is_skipped_without_a_prompt(category: str, attended: None, caplog: pytest.LogCaptureFixture) -> None:
     helper = _Helper(answer=True)
-    meta = Meta(category="MOVIE", year=2006)
+    meta = Meta(category=category, year=2006)
 
     with caplog.at_level("INFO", logger="UploadAssistant"):
         assert await _run("RETROMOVIESCLUB", _rmc(), meta, helper) is False  # noqa: S101

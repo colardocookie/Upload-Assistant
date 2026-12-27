@@ -4,12 +4,15 @@
 import asyncio
 import os
 from collections import Counter
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PIL import Image
 
+from src import artwork as artwork_module
 from src import prep as prep_module
 from src import prep_helpers, release_inventory
 from src.audio_classifier import detect_audio_category
@@ -90,7 +93,7 @@ def test_replayed_walk_honours_in_place_pruning(release: Path) -> None:
 
 def test_unreadable_directories_are_skipped_or_reported_like_os_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _make_release(tmp_path / "Pack")
-    blocked = os.path.join(str(root), "Extras")
+    blocked = str(root / "Extras")
     real_scandir = os.scandir
 
     def scandir(path: Any = ".") -> Any:
@@ -110,6 +113,63 @@ def test_unreadable_directories_are_skipped_or_reported_like_os_walk(tmp_path: P
 
     with pytest.raises(FileNotFoundError):
         ReleaseInventory.scan(str(tmp_path / "missing")).regular_files(str(tmp_path / "missing"))
+
+
+def test_directory_junctions_are_listed_but_not_descended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "Release"
+    real_dir = root / "Subs"
+    junction_dir = root / "LinkedTree"
+    real_dir.mkdir(parents=True)
+    (real_dir / "English.srt").write_bytes(b"sub")
+    junction_dir.mkdir()
+    (junction_dir / "Outside.mkv").write_bytes(b"outside")
+
+    scanned: list[str] = []
+    real_scandir = os.scandir
+
+    class _JunctionEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_junction(self) -> bool:
+            return True
+
+    class _WrappedScandir:
+        def __init__(self, path: str) -> None:
+            self._inner = real_scandir(path)
+
+        def __enter__(self) -> list[Any]:
+            entries = list(self._inner.__enter__())
+            return [_JunctionEntry(e) if e.name == "LinkedTree" else e for e in entries]
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+    def fake_scandir(path: Any = ".") -> Any:
+        fs_path = os.fspath(path)
+        scanned.append(fs_path)
+        if fs_path == str(root):
+            return _WrappedScandir(fs_path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    inventory = ReleaseInventory.scan(str(root))
+    walked = list(inventory.walk(str(root)))
+
+    assert str(junction_dir) not in scanned
+    assert [dirpath for dirpath, _, _ in walked] == [str(root), str(real_dir)]
+    assert "LinkedTree" in walked[0][1]
 
 
 def test_cache_is_only_used_inside_an_active_block(release: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,7 +323,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, tracker: _InFlight, *, final
     async def artwork(meta: Meta) -> None:
         artwork_inputs.append((meta.explicit_poster, meta.category))
         await tracker.run("artwork", 0.05)
-        meta.artwork_path = f"/tmp/{meta.uuid}/POSTER.png"
+        meta.artwork_path = f"/work/{meta.uuid}/POSTER.png"
 
     monkeypatch.setattr(prep_helpers, "finalize_metadata", finalize)
     monkeypatch.setattr(prep_module, "prepare_artwork", artwork)
@@ -333,3 +393,121 @@ def test_finalize_failure_cancels_the_artwork_download(monkeypatch: pytest.Monke
     with pytest.raises(SystemExit):
         _finalize(_prep(), Meta(uuid="r"))
     assert cancelled.is_set()
+
+
+def _png_bytes(color: str) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (16, 16), color).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("changed_field", ["artwork_download_url", "artwork_banner_url"])
+def test_artwork_retry_redownloads_when_download_url_changes_during_finalize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_field: str) -> None:
+    payloads = {
+        "https://cdn.example/poster-old.png": _png_bytes("red"),
+        "https://cdn.example/poster-new.png": _png_bytes("green"),
+        "https://cdn.example/banner-old.png": _png_bytes("blue"),
+        "https://cdn.example/banner-new.png": _png_bytes("yellow"),
+    }
+    downloaded: list[str] = []
+    first_pass_done = asyncio.Event()
+    real_prepare_artwork = artwork_module.prepare_artwork
+
+    async def fake_download(url: str) -> bytes:
+        downloaded.append(url)
+        return payloads[url]
+
+    async def tracked_prepare_artwork(artwork_meta: Meta) -> None:
+        await real_prepare_artwork(artwork_meta)
+        first_pass_done.set()
+
+    async def finalize(_prep: Any, meta: Meta, *_args: Any) -> None:
+        # Ensure the first pass has already fetched and written both files.
+        await first_pass_done.wait()
+        if changed_field == "artwork_download_url":
+            meta.artwork_download_url = "https://cdn.example/poster-new.png"
+        else:
+            meta.artwork_banner_url = "https://cdn.example/banner-new.png"
+
+    monkeypatch.setattr(artwork_module, "is_public_http_url", lambda url: bool(url))
+    monkeypatch.setattr(artwork_module, "download_public_image", fake_download)
+    monkeypatch.setattr(prep_module, "prepare_artwork", tracked_prepare_artwork)
+    monkeypatch.setattr(prep_helpers, "finalize_metadata", finalize)
+
+    meta = Meta(
+        base_dir=str(tmp_path),
+        uuid=f"retry-{changed_field}",
+        category="MOVIE",
+        artwork_download_url="https://cdn.example/poster-old.png",
+        artwork_banner_url="https://cdn.example/banner-old.png",
+    )
+    _finalize(_prep(), meta)
+
+    assert meta.artwork_path and Path(meta.artwork_path).is_file()
+    assert meta.artwork_banner_path and Path(meta.artwork_banner_path).is_file()
+    if changed_field == "artwork_download_url":
+        assert Path(meta.artwork_path).read_bytes() == payloads["https://cdn.example/poster-new.png"]
+        assert Path(meta.artwork_banner_path).read_bytes() == payloads["https://cdn.example/banner-old.png"]
+        assert downloaded == [
+            "https://cdn.example/poster-old.png",
+            "https://cdn.example/banner-old.png",
+            "https://cdn.example/poster-new.png",
+        ]
+    else:
+        assert Path(meta.artwork_path).read_bytes() == payloads["https://cdn.example/poster-old.png"]
+        assert Path(meta.artwork_banner_path).read_bytes() == payloads["https://cdn.example/banner-new.png"]
+        assert downloaded == [
+            "https://cdn.example/poster-old.png",
+            "https://cdn.example/banner-old.png",
+            "https://cdn.example/banner-new.png",
+        ]
+
+
+def test_artwork_retry_preserves_paths_assigned_during_finalize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom_poster = tmp_path / "custom_poster.png"
+    custom_banner = tmp_path / "custom_banner.png"
+    custom_poster.write_bytes(_png_bytes("purple"))
+    custom_banner.write_bytes(_png_bytes("orange"))
+
+    payloads = {
+        "https://cdn.example/poster-old.png": _png_bytes("red"),
+        "https://cdn.example/poster-new.png": _png_bytes("green"),
+        "https://cdn.example/banner-old.png": _png_bytes("blue"),
+        "https://cdn.example/banner-new.png": _png_bytes("yellow"),
+    }
+    downloaded: list[str] = []
+    first_pass_done = asyncio.Event()
+    real_prepare_artwork = artwork_module.prepare_artwork
+
+    async def fake_download(url: str) -> bytes:
+        downloaded.append(url)
+        return payloads[url]
+
+    async def tracked_prepare_artwork(artwork_meta: Meta) -> None:
+        await real_prepare_artwork(artwork_meta)
+        first_pass_done.set()
+
+    async def finalize(_prep: Any, meta: Meta, *_args: Any) -> None:
+        await first_pass_done.wait()
+        meta.artwork_download_url = "https://cdn.example/poster-new.png"
+        meta.artwork_banner_url = "https://cdn.example/banner-new.png"
+        meta.artwork_path = str(custom_poster)
+        meta.artwork_banner_path = str(custom_banner)
+
+    monkeypatch.setattr(artwork_module, "is_public_http_url", lambda url: bool(url))
+    monkeypatch.setattr(artwork_module, "download_public_image", fake_download)
+    monkeypatch.setattr(prep_module, "prepare_artwork", tracked_prepare_artwork)
+    monkeypatch.setattr(prep_helpers, "finalize_metadata", finalize)
+
+    meta = Meta(
+        base_dir=str(tmp_path),
+        uuid="retry-preserve-paths",
+        category="MOVIE",
+        artwork_download_url="https://cdn.example/poster-old.png",
+        artwork_banner_url="https://cdn.example/banner-old.png",
+    )
+    _finalize(_prep(), meta)
+
+    assert Path(meta.artwork_path).read_bytes() == custom_poster.read_bytes()
+    assert meta.artwork_banner_path and Path(meta.artwork_banner_path).read_bytes() == custom_banner.read_bytes()
+    assert downloaded == ["https://cdn.example/poster-old.png", "https://cdn.example/banner-old.png"]

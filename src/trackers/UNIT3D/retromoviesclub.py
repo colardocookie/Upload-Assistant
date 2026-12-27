@@ -184,14 +184,14 @@ class RetroMoviesClub(UNIT3D):
         return {"resolution_id": resolution_id.get(resolution_value, "11")}
 
     async def get_additional_checks(self, meta: Meta) -> bool:
+        if meta.year is not None and meta.year > 2000:
+            raise TrackerRuleError(f"released {meta.year}; tracker only accepts movies from 2000 or earlier")
         if not meta.category:
             # Unknown category may be a detection gap, not a broken rule: let the user decide.
             logger.info(f"{self.tracker}: [bold red]Category is unknown; only movies are allowed.[/bold red]")
             return False
         if meta.category != "MOVIE":
             raise TrackerRuleError(f"category is {meta.category}; tracker only accepts movies")
-        if meta.year is not None and meta.year > 2000:
-            raise TrackerRuleError(f"released {meta.year}; tracker only accepts movies from 2000 or earlier")
         return True
 
     async def get_additional_data(self, meta: Meta) -> dict[str, str]:

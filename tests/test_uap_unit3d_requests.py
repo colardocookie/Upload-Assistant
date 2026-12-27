@@ -1,3 +1,4 @@
+# ruff: noqa: S101
 # Upload Assistant © 2025 Audionut & wastaken7 — Licensed under UAPL v1.0
 """UNIT3D ``/api/requests/filter`` matching: bounty surfacing, session caching, concurrency.
 
@@ -7,10 +8,11 @@ All HTTP goes through ``httpx.MockTransport``; nothing touches the network.
 import asyncio
 import json
 import logging
-import time
+import ssl
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -105,15 +107,49 @@ def log_lines() -> Iterator[list[str]]:
         (None, None, "none"),
         ("", 2, "none (2 votes)"),
         ("lots", None, "lots"),
+        (5000, "4", "5,000 (4 votes)"),
+        (5000, "1", "5,000 (1 vote)"),
+        (5000, " 12 ", "5,000 (12 votes)"),
+        (5000, "0", "5,000"),
+        (5000, "-3", "5,000"),
+        (5000, "3.5", "5,000"),
+        (5000, "1_0", "5,000"),
+        (5000, "many", "5,000"),
+        (5000, "", "5,000"),
+        (5000, True, "5,000"),
+        (5000, False, "5,000"),
+        ("nan", None, "nan"),
+        ("inf", None, "inf"),
+        (float("nan"), None, "nan"),
+        (float("inf"), None, "inf"),
+        (float("-inf"), None, "-inf"),
     ],
 )
 def test_format_bounty(bounty: Any, votes: Any, expected: str) -> None:
     assert requests_api.format_bounty(bounty, votes) == expected
 
 
+@pytest.mark.parametrize("raw", [float("nan"), float("inf"), float("-inf"), "nan", "NaN", "inf", "-inf", "Infinity", " -Infinity "])
+def test_bounty_value_treats_non_finite_as_zero(raw: Any) -> None:
+    assert requests_api.bounty_value(raw) == 0.0
+
+
 def test_sort_by_bounty_is_descending_and_stable() -> None:
     rows = [{"id": 1, "bounty": "100"}, {"id": 2, "bounty": None}, {"id": 3, "bounty": 9000}, {"id": 4, "bounty": "100.00"}, {"id": 5, "bounty": "junk"}]
     assert [r["id"] for r in requests_api.sort_by_bounty(rows)] == [3, 1, 4, 2, 5]
+
+
+def test_sort_by_bounty_handles_non_finite_values_deterministically() -> None:
+    rows = [
+        {"id": 1, "bounty": "100"},
+        {"id": 2, "bounty": float("nan")},
+        {"id": 3, "bounty": 9000},
+        {"id": 4, "bounty": "nan"},
+        {"id": 5, "bounty": float("inf")},
+        {"id": 6, "bounty": "-inf"},
+        {"id": 7, "bounty": 500},
+    ]
+    assert [r["id"] for r in requests_api.sort_by_bounty(rows)] == [3, 7, 1, 2, 4, 5, 6]
 
 
 def test_request_web_url() -> None:
@@ -236,9 +272,11 @@ class _FakeUnit3D:
         return {"ENCODE": 3} if mapping_only else {"type_id": 3}
 
     async def get_resolution_id(self, _meta: Meta, mapping_only: bool = False) -> dict[str, Any]:
+        _ = mapping_only
         return {"1080p": 3}
 
     async def get_category_id(self, _meta: Meta, mapping_only: bool = False) -> dict[str, Any]:
+        _ = mapping_only
         return {"MOVIE": 1}
 
 
@@ -252,21 +290,40 @@ def _movie_meta(tmp_path: Path) -> Meta:
     return Meta(tmdb=31337, category="MOVIE", type="ENCODE", resolution="1080p", uuid="Fictional.Film.2031.1080p", path="/media/fictional", base_dir=str(tmp_path))
 
 
-def test_tracker_request_checks_trackers_concurrently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]) -> None:
-    async def slow(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(0.1)
-        bounty = {"alpha": 750, "bravo": "15000.00", "charlie": 40}[request.url.host.split(".")[0]]
-        return httpx.Response(200, json={"data": [_row(11, "Fictional Film", bounty, votes=2)]})
+def test_tracker_request_checks_trackers_concurrently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]
+) -> None:
+    in_flight = 0
+    max_in_flight = 0
 
-    seen = calls(slow)
-    setup = _setup(monkeypatch)
+    async def run() -> list[httpx.Request]:
+        nonlocal in_flight, max_in_flight
+        overlap_reached = asyncio.Event()
 
-    started = time.perf_counter()
-    asyncio.run(setup.tracker_request(_movie_meta(tmp_path), list(TRACKERS)))
-    elapsed = time.perf_counter() - started
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if in_flight >= 2:
+                    overlap_reached.set()
+                else:
+                    await asyncio.wait_for(overlap_reached.wait(), timeout=2.0)
+                bounty = {"alpha": 750, "bravo": "15000.00", "charlie": 40}[request.url.host.split(".")[0]]
+                return httpx.Response(200, json={"data": [_row(11, "Fictional Film", bounty, votes=2)]})
+            finally:
+                in_flight -= 1
+
+        seen = calls(handler)
+        setup = _setup(monkeypatch)
+        await setup.tracker_request(_movie_meta(tmp_path), list(TRACKERS))
+        return seen
+
+    seen = asyncio.run(run())
 
     assert len(seen) == 3
-    assert elapsed < 0.25, f"three 100 ms lookups should overlap, took {elapsed:.3f}s"
+    assert max_in_flight >= 2, f"expected concurrent tracker lookups, saw max_in_flight={max_in_flight}"
+    assert in_flight == 0
     exact = [line for line in log_lines if "Found exact request match" in line]
     assert len(exact) == 3
     assert any("BRAVO" in line and "15,000 (2 votes)" in line for line in exact)
@@ -275,7 +332,9 @@ def test_tracker_request_checks_trackers_concurrently(monkeypatch: pytest.Monkey
     assert saved[0]["bounty"] == "15000.00"
 
 
-def test_tracker_request_records_highest_bounty_match(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]) -> None:
+def test_tracker_request_records_highest_bounty_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]], log_lines: list[str]
+) -> None:
     payload = {"data": [_row(1, "Fictional Film", 100), _row(2, "Fictional Film", "9000.00", votes=5), _row(3, "Fictional Film", 2500)]}
     calls(lambda _req: httpx.Response(200, json=payload))
 
@@ -296,7 +355,9 @@ def test_tracker_request_records_highest_bounty_match(monkeypatch: pytest.Monkey
             3,
             id="highest-bounty-exact-wins",
         ),
-        pytest.param([_row(1, "Fictional Film 2160p", 300, resolution_id=1), _row(2, "Fictional Film 2160p", 9000, resolution_id=1)], 2, id="highest-bounty-partial-without-exact"),
+        pytest.param(
+            [_row(1, "Fictional Film 2160p", 300, resolution_id=1), _row(2, "Fictional Film 2160p", 9000, resolution_id=1)], 2, id="highest-bounty-partial-without-exact"
+        ),
     ],
 )
 def test_tracker_request_prefers_exact_over_higher_bounty_partial(
@@ -308,6 +369,7 @@ def test_tracker_request_prefers_exact_over_higher_bounty_partial(
 
     saved = json.loads((tmp_path / "tmp" / "ALPHA_request_results.json").read_text(encoding="utf-8"))
     assert [entry["url"] for entry in saved] == [f"https://alpha.example.invalid/requests/{expected_id}"]
+
 
 def test_tracker_request_skips_unsupported_tracker_on_later_items(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Callable[[Handler], list[httpx.Request]]) -> None:
     seen = calls(lambda req: httpx.Response(405) if req.url.host.startswith("charlie") else httpx.Response(200, json={"data": []}))
@@ -321,3 +383,74 @@ def test_tracker_request_skips_unsupported_tracker_on_later_items(monkeypatch: p
     hosts = [req.url.host.split(".")[0] for req in seen]
     assert hosts.count("charlie") == 1
     assert hosts.count("alpha") == hosts.count("bravo") == 4
+
+
+def test_malformed_hawke_attributes_do_not_discard_valid_requests() -> None:
+    rows = [{"id": "1", "attributes": None}, {"id": "2", "attributes": {"name": "Valid"}}]
+    parsed = requests_api.parse_request_items("HAWKEUNO", {"data": rows})
+    assert parsed is not None
+    assert [row["name"] for row in parsed] == ["Valid"]
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        pytest.param({}, id="missing-trackers"),
+        pytest.param({"TRACKERS": {}}, id="missing-tracker"),
+        pytest.param({"TRACKERS": {"ALPHA": {}}}, id="missing-api-key"),
+        pytest.param({"TRACKERS": {"ALPHA": {"api_key": None}}}, id="none-api-key"),
+        pytest.param({"TRACKERS": {"ALPHA": {"api_key": "   "}}}, id="blank-api-key"),
+    ],
+)
+def test_missing_or_invalid_api_key_returns_empty_without_raising(calls: Callable[[Handler], list[httpx.Request]], bad_config: dict[str, Any]) -> None:
+    seen = calls(lambda _req: httpx.Response(200, json={"data": [_row(1, "Never Sent", 10)]}))
+    assert asyncio.run(requests_api.fetch_unit3d_requests(bad_config, Meta(tmdb=5), "ALPHA", _url("ALPHA"))) == []
+    assert seen == []
+
+
+def test_fetch_parses_json_once_and_passes_payload_to_observer(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"data": [_row(1, "Single Parse", 500)], "api_key": {"expires_at": "2027-01-01T00:00:00+00:00"}}
+    json_calls = 0
+
+    class _CountingResponse(httpx.Response):
+        def json(self, **kwargs: Any) -> Any:
+            nonlocal json_calls
+            json_calls += 1
+            return super().json(**kwargs)
+
+    class _SingleClient:
+        async def __aenter__(self) -> _SingleClient:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            pass
+
+        async def get(self, *, url: str, headers: dict[str, str], params: Any = None) -> httpx.Response:
+            _ = (headers, params)
+            return _CountingResponse(200, json=payload, request=httpx.Request("GET", url))
+
+    observe = Mock()
+    monkeypatch.setattr(requests_api, "observe_tracker_response", observe)
+    monkeypatch.setattr(requests_api, "_new_client", _SingleClient)
+    meta = Meta(tmdb=42)
+
+    result = asyncio.run(requests_api.fetch_unit3d_requests(CONFIG, meta, "ALPHA", _url("ALPHA")))
+
+    assert [r["id"] for r in result] == [1]
+    assert json_calls == 1
+    observe.assert_called_once()
+    assert observe.call_args.kwargs == {"payload": payload}
+
+
+def test_shared_ssl_context_and_new_client_reuse_context() -> None:
+    ctx1 = requests_api.shared_ssl_context()
+    ctx2 = requests_api.shared_ssl_context()
+    assert isinstance(ctx1, ssl.SSLContext)
+    assert ctx1 is ctx2
+
+    async def check_client() -> None:
+        async with requests_api._new_client() as client:
+            assert isinstance(client, httpx.AsyncClient)
+            assert client.timeout == httpx.Timeout(10.0)
+
+    asyncio.run(check_client())

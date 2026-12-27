@@ -408,6 +408,21 @@ def test_clean_unit3d_description_removes_signature_of_a_renamed_fork() -> None:
     assert cleaned == "Fictional notes."
 
 
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "[right][url=https://github.com/fictional-user/Upload-Assistant][size=4]Upload-Assistant v1.2[/size][/url][/right]",
+        "[right][url=https://github.com/fictional-user/Upload-Assistant][size=4]Upload-Assistant v1.2 (fork)[/size][/url][/right]",
+        "[align=right][url=https://github.com/fictional-user/Upload-Assistant][size=1]Upload-Assistant v1.2 (fork)[/size][/url][/align]",
+        "[right][url=https://github.com/fictional-user/Upload-Assistant][size=4]Compartilhado com Upload-Assistant v1.2 (fork)[/size][/url][/right]",
+    ],
+)
+def test_clean_unit3d_description_removes_plain_and_older_signatures(signature: str) -> None:
+    cleaned, _images = BBCODE().clean_unit3d_description(f"Fictional notes.\n{signature}", "https://unit3d.example/api/torrents/1")
+
+    assert cleaned == "Fictional notes."
+
+
 def test_clean_unit3d_description_keeps_links_to_other_github_projects() -> None:
     desc = "[right][url=https://github.com/fictional-user/fictional-tool][size=4]Shared with Upload-Assistant v1.2[/size][/url][/right]"
 

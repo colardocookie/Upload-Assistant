@@ -1,6 +1,7 @@
 # Upload Assistant © 2025 Audionut & wastaken7 — Licensed under UAPL v1.0
 import asyncio
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -31,8 +32,103 @@ IMDB_GRAPHQL_HEADERS = {
 _IMDB_RETRY_DELAY_S = 0.1
 
 
+_MAX_IMDB_ID_DIGITS = 15
+_MAX_IMDB_RELEASE_YEAR = 9999
+_MAX_IMDB_RUNTIME_SECONDS = 10**12
+
+
 def _is_str_dict(value: object) -> TypeIs[dict[str, Any]]:
     return isinstance(value, dict)
+
+
+def _is_valid_imdb_id(value: object) -> TypeIs[str]:
+    if not isinstance(value, str) or not value.startswith("tt"):
+        return False
+    numeric_part = value[2:]
+    if not (1 <= len(numeric_part) <= _MAX_IMDB_ID_DIGITS):
+        return False
+    return numeric_part.isascii() and numeric_part.isdigit() and any(ch != "0" for ch in numeric_part)
+
+
+def _is_valid_imdb_search_edge(edge: object) -> TypeIs[dict[str, Any]]:
+    if not _is_str_dict(edge):
+        return False
+    node = edge.get("node")
+    if not _is_str_dict(node):
+        return False
+    title = node.get("title")
+    if not _is_str_dict(title):
+        return False
+    if not _is_valid_imdb_id(title.get("id")):
+        return False
+    title_text = title.get("titleText")
+    if title_text is not None:
+        if not _is_str_dict(title_text):
+            return False
+        text = title_text.get("text")
+        if text is not None and not isinstance(text, str):
+            return False
+    original_title_text = title.get("originalTitleText")
+    if original_title_text is not None:
+        if not _is_str_dict(original_title_text):
+            return False
+        original_text = original_title_text.get("text")
+        if original_text is not None and not isinstance(original_text, str):
+            return False
+    title_type = title.get("titleType")
+    if title_type is not None:
+        if not _is_str_dict(title_type):
+            return False
+        for key in ("id", "text"):
+            type_value = title_type.get(key)
+            if type_value is not None and not isinstance(type_value, str):
+                return False
+    release_year = title.get("releaseYear")
+    if release_year is not None:
+        if not _is_str_dict(release_year):
+            return False
+        year = release_year.get("year")
+        if year is not None and (isinstance(year, bool) or not isinstance(year, int) or abs(year) > _MAX_IMDB_RELEASE_YEAR):
+            return False
+    runtime = title.get("runtime")
+    if runtime is not None:
+        if not _is_str_dict(runtime):
+            return False
+        seconds = runtime.get("seconds")
+        if seconds is not None:
+            if isinstance(seconds, bool):
+                return False
+            if isinstance(seconds, int):
+                if abs(seconds) >= _MAX_IMDB_RUNTIME_SECONDS:
+                    return False
+            elif isinstance(seconds, float):
+                if not math.isfinite(seconds) or abs(seconds) >= _MAX_IMDB_RUNTIME_SECONDS:
+                    return False
+            else:
+                return False
+    plot = title.get("plot")
+    if plot is not None:
+        if not _is_str_dict(plot):
+            return False
+        plot_text = plot.get("plotText")
+        if plot_text is not None:
+            if not _is_str_dict(plot_text):
+                return False
+            plain_text = plot_text.get("plainText")
+            if plain_text is not None and not isinstance(plain_text, str):
+                return False
+    primary_image = title.get("primaryImage")
+    if primary_image is not None:
+        if not _is_str_dict(primary_image):
+            return False
+        image_url = primary_image.get("url")
+        if image_url is not None and not isinstance(image_url, str):
+            return False
+    return True
+
+
+def _is_valid_imdb_search_edges(edges: object) -> TypeIs[list[dict[str, Any]]]:
+    return isinstance(edges, list) and all(_is_valid_imdb_search_edge(edge) for edge in edges)
 
 
 def _normalized_title(value: str) -> str:
@@ -596,12 +692,12 @@ class ImdbManager:
             constraints_string = ", ".join(constraints_parts)
             if constraints_string in seen_constraints:
                 return []
-            seen_constraints.add(constraints_string)
 
             if cache is not None:
                 cached_results = await cache.get("imdb", "search", constraints_string)
-                if not is_cache_miss(cached_results) and isinstance(cached_results, list):
-                    return cast(list[dict[str, Any]], cached_results)
+                if not is_cache_miss(cached_results) and _is_valid_imdb_search_edges(cached_results):
+                    seen_constraints.add(constraints_string)
+                    return cached_results
 
             if needs_initial_delay or live_requests_made > 0:
                 needs_initial_delay = False
@@ -654,9 +750,18 @@ class ImdbManager:
                 logger.info(f"[red]IMDb GraphQL API error: {e}[/red]")
                 return []
 
-            results = cast(list[dict[str, Any]], self.safe_get(data, ["data", "advancedTitleSearch", "edges"], []))
-            if cache is not None and isinstance(data, dict) and not data.get("errors"):
-                await cache.set("imdb", "search", constraints_string, results, negative=not results)
+            payload_data = data.get("data") if _is_str_dict(data) else None
+            advanced_search = payload_data.get("advancedTitleSearch") if _is_str_dict(payload_data) else None
+            raw_edges = advanced_search.get("edges") if _is_str_dict(advanced_search) else None
+            if not _is_str_dict(data) or data.get("errors") or not isinstance(raw_edges, list):
+                return []
+
+            results = [edge for edge in raw_edges if _is_valid_imdb_search_edge(edge)]
+            has_malformed_edges = len(results) != len(raw_edges)
+            if not has_malformed_edges:
+                seen_constraints.add(constraints_string)
+                if cache is not None:
+                    await cache.set("imdb", "search", constraints_string, results, negative=not results)
             search_results = results
 
             logger.debug(f"[yellow]Found {len(results)} results...[/yellow]")
@@ -773,8 +878,8 @@ class ImdbManager:
                 imdb_id = title.get("id", "")
                 candidate = {
                     "id": imdb_id,
-                    "title": self.safe_get(title, ["titleText", "text"], ""),
-                    "type": self.safe_get(title, ["titleType", "text"], ""),
+                    "title": self.safe_get(title, ["titleText", "text"], "") or "",
+                    "type": self.safe_get(title, ["titleType", "text"], "") or "",
                     "year": self.safe_get(title, ["releaseYear", "year"], None),
                 }
                 reason = imdb_match_rejection(category or "", search_year, [filename, secondary_title or ""], candidate)
@@ -789,8 +894,8 @@ class ImdbManager:
             title = self.safe_get(search_results[0], ["node", "title"], {})
             candidate = {
                 "id": title.get("id", ""),
-                "title": self.safe_get(title, ["titleText", "text"], ""),
-                "type": self.safe_get(title, ["titleType", "text"], ""),
+                "title": self.safe_get(title, ["titleText", "text"], "") or "",
+                "type": self.safe_get(title, ["titleType", "text"], "") or "",
                 "year": self.safe_get(title, ["releaseYear", "year"], None),
             }
             reason = imdb_match_rejection(category or "", search_year, [filename, secondary_title or ""], candidate)
@@ -809,8 +914,8 @@ class ImdbManager:
             for r in search_results:
                 node = self.safe_get(r, ["node"], {})
                 title = self.safe_get(node, ["title"], {})
-                title_text = self.safe_get(title, ["titleText", "text"], "")
-                result_year = self.safe_get(title, ["releaseYear", "year"], 0)
+                title_text = self.safe_get(title, ["titleText", "text"], "") or ""
+                result_year = self.safe_get(title, ["releaseYear", "year"], 0) or 0
 
                 similarity = SequenceMatcher(None, filename_norm, title_text.lower().strip()).ratio()
 
@@ -828,8 +933,8 @@ class ImdbManager:
                 title = self.safe_get(result, ["node", "title"], {})
                 candidate = {
                     "id": title.get("id", ""),
-                    "title": self.safe_get(title, ["titleText", "text"], ""),
-                    "type": self.safe_get(title, ["titleType", "text"], ""),
+                    "title": self.safe_get(title, ["titleText", "text"], "") or "",
+                    "type": self.safe_get(title, ["titleType", "text"], "") or "",
                     "year": self.safe_get(title, ["releaseYear", "year"], None),
                 }
                 if not imdb_match_rejection(category or "", search_year, [filename, secondary_title or ""], candidate):
@@ -857,7 +962,7 @@ class ImdbManager:
 
                 if best_similarity - second_best >= 0.10:
                     logger.debug(
-                        f"[green]Auto-selecting best match: {self.safe_get(sorted_results[0], ['node', 'title', 'titleText', 'text'], '')} (similarity: {best_similarity:.2f})[/green]"
+                        f"[green]Auto-selecting best match: {self.safe_get(sorted_results[0], ['node', 'title', 'titleText', 'text'], '') or ''} (similarity: {best_similarity:.2f})[/green]"
                     )
                     imdb_id = self.safe_get(sorted_results[0], ["node", "title", "id"], "")
                     if imdb_id:
@@ -882,11 +987,11 @@ class ImdbManager:
             for idx, candidate in enumerate(sorted_results):
                 node = self.safe_get(candidate, ["node"], {})
                 title = self.safe_get(node, ["title"], {})
-                title_text = self.safe_get(title, ["titleText", "text"], "")
+                title_text = self.safe_get(title, ["titleText", "text"], "") or ""
                 year = self.safe_get(title, ["releaseYear", "year"], None)
-                imdb_id = self.safe_get(title, ["id"], "")
-                title_type = self.safe_get(title, ["titleType", "text"], "")
-                plot = self.safe_get(title, ["plot", "plotText", "plainText"], "")
+                imdb_id = self.safe_get(title, ["id"], "") or ""
+                title_type = self.safe_get(title, ["titleType", "text"], "") or ""
+                plot = self.safe_get(title, ["plot", "plotText", "plainText"], "") or ""
                 similarity_score = results_with_similarity[idx][1]
 
                 logger.info(

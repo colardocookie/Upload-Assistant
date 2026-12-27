@@ -10,6 +10,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -19,15 +20,34 @@ from typing import Any, TypeIs
 from src.stats import record_event_async
 
 _VERSION = 1
-_LOCKS: dict[Path, asyncio.Lock] = {}
-_INFLIGHT: dict[tuple[str, str, str, str], asyncio.Future[Any]] = {}
+# Disk operations for a logical cache key share a worker-thread lock across event loops.
+# Fixed stripes bound the lock count even for long-lived processes.
+_DISK_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+class _InFlightFetch:
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
+_INFLIGHT: dict[tuple[asyncio.AbstractEventLoop, tuple[str, str, str, str]], _InFlightFetch] = {}
+_INFLIGHT_LOCK = threading.Lock()
 _MISSING = object()
 _RUN_DISABLED = False
 _L1_MAX_ENTRIES = 512
-# (expires_at, mtime_ns, size, value)
-_L1Entry = tuple[float, int, int, Any]
+# (st_dev, st_ino, st_ctime_ns, st_mtime_ns, st_size)
+_FileStatStamp = tuple[int, int, int, int, int]
+# (expires_at, stat_stamp, value)
+_L1Entry = tuple[float, _FileStatStamp, Any]
 _L1_CACHE: OrderedDict[tuple[str, str, str, str], _L1Entry] = OrderedDict()
 _L1_LOCK = threading.Lock()
+
+
+def _stat_stamp(st: os.stat_result) -> _FileStatStamp:
+    return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
 
 
 def _is_str_dict(value: object) -> TypeIs[dict[str, Any]]:
@@ -64,21 +84,30 @@ def clear_memory_cache() -> None:
         _L1_CACHE.clear()
 
 
-def _read_disk_entry(path: Path) -> tuple[str, int, int] | None:
+def _read_disk_entry(path: Path) -> tuple[str, _FileStatStamp] | None:
     try:
         st = path.stat()
-        return path.read_text(encoding="utf-8"), st.st_mtime_ns, st.st_size
+        return path.read_text(encoding="utf-8"), _stat_stamp(st)
     except OSError:
         return None
 
 
-def _write_disk_entry(path: Path, serialized: str) -> tuple[int, int]:
+def _disk_lock_for(l1_key: tuple[str, str, str, str]) -> threading.Lock:
+    return _DISK_LOCKS[hash(l1_key) % len(_DISK_LOCKS)]
+
+
+def _write_disk_entry(path: Path, serialized: str) -> _FileStatStamp:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".tmp.{os.getpid()}")
-    temporary.write_text(serialized, encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+    try:
+        temporary.write_text(serialized, encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
     st = path.stat()
-    return st.st_mtime_ns, st.st_size
+    return _stat_stamp(st)
 
 
 def _unlink_disk_entry(path: Path) -> bool:
@@ -189,14 +218,14 @@ class MetadataCache:
         with _L1_LOCK:
             cached = _L1_CACHE.get(l1_key)
         if cached is not None:
-            expires_at, cached_mtime_ns, cached_size, cached_value = cached
+            expires_at, cached_stamp, cached_value = cached
             try:
                 st = path.stat()
             except OSError:
                 _l1_delete(l1_key)
                 await record_event_async("cache", service=provider, operation=resource, outcome="miss")
                 return _MISSING
-            if st.st_mtime_ns == cached_mtime_ns and st.st_size == cached_size:
+            if _stat_stamp(st) == cached_stamp:
                 if expires_at >= time.time():
                     with _L1_LOCK:
                         if l1_key in _L1_CACHE:
@@ -212,7 +241,7 @@ class MetadataCache:
         value = _MISSING
         disk_entry = await asyncio.to_thread(_read_disk_entry, path)
         if disk_entry is not None:
-            raw, mtime_ns, size = disk_entry
+            raw, stamp = disk_entry
             try:
                 entry = json.loads(raw)
                 expires_at = float(entry.get("expires_at", 0)) if _is_str_dict(entry) else 0.0
@@ -220,7 +249,7 @@ class MetadataCache:
                     parsed_value = entry.get("value", _MISSING)
                     if parsed_value is not _MISSING:
                         outcome = "hit"
-                        _l1_put(l1_key, (expires_at, mtime_ns, size, parsed_value))
+                        _l1_put(l1_key, (expires_at, stamp, parsed_value))
                         value = _clone_value(parsed_value)
             except ValueError, TypeError:
                 pass
@@ -242,29 +271,36 @@ class MetadataCache:
             serialized = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
         except TypeError, ValueError:
             return
-        lock = _LOCKS.setdefault(path, asyncio.Lock())
-        async with lock:
-            try:
-                mtime_ns, size = await asyncio.to_thread(_write_disk_entry, path, serialized)
-                _l1_put(l1_key, (expires_at, mtime_ns, size, _clone_value(value)))
-                await record_event_async(
-                    "cache",
-                    service=provider,
-                    operation=resource,
-                    outcome="write",
-                    bytes_count=len(serialized.encode("utf-8")),
-                )
-            except OSError:
-                return
+        snapshot = _clone_value(value)
+
+        def write() -> None:
+            with _disk_lock_for(l1_key):
+                stamp = _write_disk_entry(path, serialized)
+                _l1_put(l1_key, (expires_at, stamp, snapshot))
+
+        try:
+            await asyncio.to_thread(write)
+            await record_event_async(
+                "cache",
+                service=provider,
+                operation=resource,
+                outcome="write",
+                bytes_count=len(serialized.encode("utf-8")),
+            )
+        except OSError:
+            return
 
     async def delete(self, provider: str, resource: str, key: str) -> bool:
         """Remove one cache entry from both the process-local L1 cache and disk."""
         l1_key = self._l1_key(provider, resource, key)
         path = self._path(provider, resource, key)
-        _l1_delete(l1_key)
-        lock = _LOCKS.setdefault(path, asyncio.Lock())
-        async with lock:
-            return await asyncio.to_thread(_unlink_disk_entry, path)
+
+        def remove() -> bool:
+            with _disk_lock_for(l1_key):
+                _l1_delete(l1_key)
+                return _unlink_disk_entry(path)
+
+        return await asyncio.to_thread(remove)
 
     async def clear(self) -> None:
         """Clear all L1 entries and cached JSON files belonging to this cache root."""
@@ -291,30 +327,64 @@ class MetadataCache:
             return cached
 
         l1_key = self._l1_key(provider, resource, key)
-        inflight = _INFLIGHT.get(l1_key)
-        if inflight is not None:
-            result = await asyncio.shield(inflight)
-            return _clone_value(result)
-
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[Any] = loop.create_future()
-        _INFLIGHT[l1_key] = future
+        flight_key = (loop, l1_key)
+        done_result: Any = _MISSING
+        active_entry: _InFlightFetch | None = None
+        with _INFLIGHT_LOCK:
+            entry = _INFLIGHT.get(flight_key)
+            if entry is not None and entry.task.done():
+                if not entry.task.cancelled() and entry.task.exception() is None:
+                    done_result = entry.task.result()
+                else:
+                    entry = None
+
+            if done_result is _MISSING:
+                if entry is None:
+
+                    async def _run_fetch() -> Any:
+                        result = await fetcher()
+                        if result is not None or cache_negative:
+                            await self.set(provider, resource, key, result, negative=result is None)
+                        return result
+
+                    task = loop.create_task(_run_fetch())
+                    entry = _InFlightFetch(task)
+                    _INFLIGHT[flight_key] = entry
+
+                    def _cleanup(
+                        done_task: asyncio.Task[Any],
+                        key_to_pop: tuple[asyncio.AbstractEventLoop, tuple[str, str, str, str]] = flight_key,
+                        expected: _InFlightFetch = entry,
+                    ) -> None:
+                        with _INFLIGHT_LOCK:
+                            if _INFLIGHT.get(key_to_pop) is expected:
+                                _INFLIGHT.pop(key_to_pop, None)
+                        if not done_task.cancelled():
+                            # Retrieve any exception so asyncio never warns when all waiters were cancelled.
+                            done_task.exception()
+
+                    task.add_done_callback(_cleanup)
+
+                entry.waiters += 1
+                active_entry = entry
+
+        if active_entry is None:
+            return _clone_value(done_result)
+
         try:
-            result = await fetcher()
-            if result is not None or cache_negative:
-                await self.set(provider, resource, key, result, negative=result is None)
-            if not future.done():
-                future.set_result(result)
+            result = await asyncio.shield(active_entry.task)
             return _clone_value(result)
-        except BaseException as exc:
-            if not future.done():
-                future.set_exception(exc)
-                # Mark exception as retrieved so asyncio does not warn when there are no waiters.
-                future.exception()
-            raise
         finally:
-            if _INFLIGHT.get(l1_key) is future:
-                _INFLIGHT.pop(l1_key, None)
+            should_cancel = False
+            with _INFLIGHT_LOCK:
+                active_entry.waiters -= 1
+                if active_entry.waiters == 0 and not active_entry.task.done():
+                    if _INFLIGHT.get(flight_key) is active_entry:
+                        _INFLIGHT.pop(flight_key, None)
+                    should_cancel = True
+            if should_cancel:
+                active_entry.task.cancel()
 
 
 def cache_for(base_dir: str | Path, config: dict[str, Any] | None = None) -> MetadataCache:

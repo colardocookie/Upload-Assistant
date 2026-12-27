@@ -16,9 +16,10 @@ Every UNIT3D tracker that declares ``requests_url`` goes through
 from __future__ import annotations
 
 import functools
+import math
 import re
 import ssl
-from typing import Any, TypeIs, cast
+from typing import Any, TypeIs
 
 import httpx
 
@@ -63,17 +64,41 @@ def _is_str_dict(value: object) -> TypeIs[dict[str, Any]]:
     return isinstance(value, dict)
 
 
+def _is_finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _parse_votes(votes: Any) -> int | None:
+    if isinstance(votes, bool):
+        return None
+    if isinstance(votes, int):
+        return votes if votes >= 0 else None
+    if isinstance(votes, str):
+        stripped = votes.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+    return None
+
+
 def bounty_value(bounty: Any) -> float:
-    """Numeric bounty for sorting; unparseable or missing bounties rank last."""
+    """Numeric bounty for sorting; unparseable, non-finite, or missing bounties rank last."""
     if isinstance(bounty, bool):
         return 0.0
     if isinstance(bounty, int | float):
-        return float(bounty)
+        try:
+            parsed = float(bounty)
+        except OverflowError:
+            return 0.0
+        return parsed if math.isfinite(parsed) else 0.0
     if isinstance(bounty, str):
         try:
-            return float(bounty.replace(",", "").strip())
+            parsed = float(bounty.replace(",", "").strip())
         except ValueError:
             return 0.0
+        return parsed if math.isfinite(parsed) else 0.0
     return 0.0
 
 
@@ -83,22 +108,23 @@ def format_bounty(bounty: Any, votes: Any = None) -> str:
         text = "none"
     elif isinstance(bounty, bool):
         text = str(bounty)
-    elif isinstance(bounty, int | float) or (isinstance(bounty, str) and _looks_numeric(bounty)):
+    elif (isinstance(bounty, int | float) and _is_finite_number(bounty)) or (isinstance(bounty, str) and _looks_numeric(bounty)):
         amount = bounty_value(bounty)
         text = f"{amount:,.0f}" if amount.is_integer() else f"{amount:,.2f}".rstrip("0").rstrip(".")
     else:
         text = str(bounty)
-    if isinstance(votes, int) and not isinstance(votes, bool) and votes > 0:
-        text += f" ({votes} vote{'s' if votes != 1 else ''})"
+    vote_count = _parse_votes(votes)
+    if vote_count is not None and vote_count > 0:
+        text += f" ({vote_count} vote{'s' if vote_count != 1 else ''})"
     return text
 
 
 def _looks_numeric(value: str) -> bool:
     try:
-        float(value.replace(",", "").strip())
+        parsed = float(value.replace(",", "").strip())
     except ValueError:
         return False
-    return True
+    return math.isfinite(parsed)
 
 
 def request_web_url(api_url: str, request_id: Any) -> str:
@@ -122,7 +148,9 @@ def parse_request_items(tracker: str, data: object) -> list[JsonDict] | None:
     is_hawke = tracker.upper() == "HAWKEUNO"
     requests: list[JsonDict] = []
     for each in rows:
-        attributes = cast(JsonDict, each.get("attributes", each)) if is_hawke else each
+        attributes = each.get("attributes", each) if is_hawke else each
+        if not _is_str_dict(attributes):
+            continue
         requests.append(
             {
                 "id": each.get("id") if is_hawke else attributes.get("id"),
@@ -157,12 +185,18 @@ async def fetch_unit3d_requests(config: dict[str, Any], meta: Meta, tracker: str
         return []
 
     logger.debug(f"[bold green]Searching for existing requests on {tracker}[/bold green]")
-    headers = {"Authorization": f"Bearer {config['TRACKERS'][tracker]['api_key'].strip()}", "Accept": "application/json"}
-    params = {"tmdbId": meta.tmdb} if tracker == "HAWKEUNO" else {"tmdb": meta.tmdb}
     try:
+        trackers_cfg = config.get("TRACKERS")
+        tracker_cfg = trackers_cfg.get(tracker) if isinstance(trackers_cfg, dict) else None
+        raw_api_key = tracker_cfg.get("api_key") if isinstance(tracker_cfg, dict) else None
+        api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
+        if not api_key:
+            logger.debug(f"Skipping request search on {tracker}: missing api_key")
+            return []
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+        params = {"tmdbId": meta.tmdb} if tracker == "HAWKEUNO" else {"tmdb": meta.tmdb}
         async with _new_client() as client:
             response = await client.get(url=url, headers=headers, params=params)
-        observe_tracker_response(config, meta, tracker, response)
         if response.status_code in UNSUPPORTED_STATUSES:
             _unsupported_endpoints[(tracker, url)] = response.status_code
             logger.info(f"[yellow]{tracker} does not support request search (HTTP {response.status_code}); skipping it for this session.[/yellow]")
@@ -171,6 +205,12 @@ async def fetch_unit3d_requests(config: dict[str, Any], meta: Meta, tracker: str
             logger.info(f"[bold red]Failed to search torrents on {tracker}. HTTP Status: {response.status_code}")
             return []
         data: object = response.json()
+        observe_tracker_response(config, meta, tracker, response, payload=data)
+        requests = parse_request_items(tracker, data)
+        if requests is None:
+            logger.info(f"[bold red]Unexpected response format: {type(data)}[/bold red]")
+            return []
+        return sort_by_bounty(requests)
     except httpx.TimeoutException:
         logger.info("[bold red]Request timed out after 10 seconds")
         return []
@@ -180,9 +220,3 @@ async def fetch_unit3d_requests(config: dict[str, Any], meta: Meta, tracker: str
     except Exception as e:
         logger.error(f"[bold red]Unexpected error: {e}")
         return []
-
-    requests = parse_request_items(tracker, data)
-    if requests is None:
-        logger.info(f"[bold red]Unexpected response format: {type(data)}[/bold red]")
-        return []
-    return sort_by_bounty(requests)

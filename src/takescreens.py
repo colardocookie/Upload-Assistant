@@ -9,6 +9,7 @@ import platform
 import random
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -72,6 +73,8 @@ tone_map = False
 ffmpeg_compression = "6"
 LOSTIMG_MIN_SIZE = 75_000
 LOSTIMG_MAX_SIZE = 20_000_000
+DVD_CAPTURE_STATUS_INTERVAL = 30
+type DvdCaptureTask = tuple[int, str, str, str, Meta, float, float, float, float] | tuple[int, str, str, str, Meta, float, float, float, float, int | None]
 
 
 def is_valid_lostimg_image_size(image_size: int) -> bool:
@@ -244,7 +247,7 @@ async def _render_xxx_contact_sheet_grid(
         tile_tasks = [asyncio.create_task(_render_tile(index, start_time, tiles[index])) for index, start_time in enumerate(start_times)]
         try:
             await asyncio.gather(*tile_tasks)
-        except Exception:
+        except BaseException:
             for task in tile_tasks:
                 if not task.done():
                     task.cancel()
@@ -738,11 +741,13 @@ async def run_ffmpeg(command: Any) -> tuple[int | None, bytes, bytes]:
             with contextlib.suppress(ProcessLookupError):
                 process.terminate()
             try:
-                await asyncio.wait_for(process.wait(), timeout=3)
-            except TimeoutError:
+                # Drain captured output while waiting: wait() alone can block
+                # when a verbose process fills one of its pipe buffers.
+                await asyncio.wait_for(process.communicate(), timeout=3)
+            except TimeoutError, asyncio.CancelledError:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
-                await process.wait()
+                await process.communicate()
         raise
     return process.returncode, stdout, stderr
 
@@ -1179,7 +1184,16 @@ async def matching_dvd_title(disc_path: Path, expected_duration: float) -> int |
         return None
     try:
         probe_binary = configured_binary("ffprobe_path", {"DEFAULT": default_config}) or "ffprobe"
-    except FileNotFoundError:
+        demuxers = await asyncio.to_thread(
+            subprocess.run,
+            [probe_binary, "-v", "error", "-demuxers"],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired:
+        return None
+    if not re.search(rb"^\s*D\s+dvdvideo\b", demuxers.stdout, re.MULTILINE):
         return None
 
     for title in range(1, 100):
@@ -1273,6 +1287,8 @@ async def dvd_screenshots(
     title_vobs = [str(Path(meta.discs[disc_num]["path"]) / f"VTS_{vob}") for vob in content_vobs]
     disc_path = Path(meta.discs[disc_num]["path"])
     dvd_title = await matching_dvd_title(disc_path, ifo_duration)
+    if dvd_title is None:
+        logger.info("[yellow]No matching seekable DVD title found; using sequential VOB decoding for screenshots. Later frames can take longer to capture.[/yellow]")
     input_file = title_vobs[0] if len(title_vobs) == 1 else f"concat:{'|'.join(title_vobs)}"
     voblength = 0.0
     for title_vob in title_vobs:
@@ -1292,48 +1308,32 @@ async def dvd_screenshots(
     if ifo_duration:
         voblength = ifo_duration
     ss_times = await valid_ss_time([], num_screens, voblength, frame_rate, meta, retake=retry_cap)
-    image_paths: list[str] = []
-    input_files: list[str] = []
-
-    for i in range(num_screens + 1):
-        image = str(screenshot_dir / f"{sanitized_disc_name}-{i}.png")
-        image_paths.append(image)
-        input_files.append(input_file)
+    dvd_capture_args: list[DvdCaptureTask] = [
+        (i, input_file, str(screenshot_dir / f"{sanitized_disc_name}-{i}.png"), ss_times[i], meta, width, height, w_sar, h_sar, dvd_title) for i in range(num_screens + 1)
+    ]
 
     if meta.frame_overlay and any(overlay_options(default_config)[key] for key in ("overlay_frame_number", "overlay_frame_type")):
         logger.debug("[yellow]Getting frame information for overlays...")
-        frame_info_tasks = [get_frame_info(input_files[i], ss_times[i], meta, dvd_title=dvd_title) for i in range(num_screens + 1)]
-
+        frame_info_tasks = [get_frame_info(input_file, task[3], meta, dvd_title=dvd_title) for task in dvd_capture_args]
         frame_info_results = await asyncio.gather(*frame_info_tasks)
-        meta.frame_info_map = {}
-
-        for i, info in enumerate(frame_info_results):
-            meta.frame_info_map[ss_times[i]] = info
-
+        meta.frame_info_map = {task[3]: info for task, info in zip(dvd_capture_args, frame_info_results, strict=True)}
         logger.debug(f"[cyan]Collected frame information for {len(frame_info_results)} frames")
 
-    num_workers = min(num_screens + 1, task_limit)
+    if dvd_title is None:
+        results = await capture_dvd_batch(dvd_capture_args)
+    else:
+        semaphore = asyncio.Semaphore(task_limit)
 
-    logger.debug(f"Using {num_workers} worker(s) for {num_screens} image(s)")
+        async def capture_dvd_with_semaphore(args: DvdCaptureTask) -> tuple[int, str | None]:
+            async with semaphore:
+                return await capture_dvd_screenshot(args, vob_fallback=False)
 
-    # Create semaphore to limit concurrent tasks
-    semaphore = asyncio.Semaphore(task_limit)
-
-    async def capture_dvd_with_semaphore(args: tuple[int, str, str, str, Meta, float, float, float, float, int | None]) -> tuple[int, str | None]:
-        async with semaphore:
-            return await capture_dvd_screenshot(args)
-
-    capture_tasks = [capture_dvd_with_semaphore((i, input_files[i], image_paths[i], ss_times[i], meta, width, height, w_sar, h_sar, dvd_title)) for i in range(num_screens + 1)]
-
-    capture_results: list[str] = []
-    results = await asyncio.gather(*capture_tasks)
-    filtered_results: list[tuple[int, str | None]] = list(results)
-
-    if len(filtered_results) != len(results):
-        logger.warning(f"[yellow]Warning: {len(results) - len(filtered_results)} capture tasks returned invalid results.")
-
-    filtered_results.sort(key=lambda x: x[0])  # Ensure order is preserved
-    capture_results = [r[1] for r in filtered_results if r[1] is not None]
+        results = await asyncio.gather(*(capture_dvd_with_semaphore(args) for args in dvd_capture_args))
+        failed_indices = {index for index, image in results if image is None}
+        if failed_indices:
+            fallback_args = [args for args in dvd_capture_args if args[0] in failed_indices]
+            results = [(index, image) for index, image in results if image is not None] + await capture_dvd_batch(fallback_args)
+    capture_results = [image for _index, image in sorted(results) if image is not None]
 
     valid_results: list[str] = []
     remaining_retakes: list[str] = []
@@ -1389,6 +1389,8 @@ async def dvd_screenshots(
         discard_smallest_capture_result(valid_results)
     if remaining_retakes:
         logger.info(f"[red]The following images could not be retaken successfully: {remaining_retakes}[/red]")
+    if len(valid_results) < num_screens:
+        logger.warning(f"[yellow]Captured {len(valid_results)} of {num_screens} needed DVD screenshots.[/yellow]")
 
     if valid_results:
         registered = register_screenshots(meta.base_dir, meta.uuid, valid_results, capture_group)
@@ -1409,73 +1411,156 @@ async def dvd_screenshots(
         await cleanup_manager.cleanup()
 
 
-async def capture_dvd_screenshot(
-    task: tuple[int, str, str, str, Meta, float, float, float, float] | tuple[int, str, str, str, Meta, float, float, float, float, int | None],
-) -> tuple[int, str | None]:
+def dvd_capture_filters(meta: Meta, seek_time: float, width: float, height: float, w_sar: float, h_sar: float) -> str:
+    filters = []
+    if w_sar != 1 or h_sar != 1:
+        filters.append(f"scale={round_to_even(width * w_sar)}:{round_to_even(height * h_sar)}")
+    filters.extend(overlay_filters(default_config, meta, seek_time, False, dvd=True))
+    return ",".join(filters) if filters else "format=rgb24"
+
+
+async def capture_dvd_batch(tasks: list[DvdCaptureTask]) -> list[tuple[int, str | None]]:
+    """Decode a VOB title once, trimming each output before scaling and overlays."""
+    ready_tasks: list[DvdCaptureTask] = []
+    for task in tasks:
+        image = Path(task[2])
+        try:
+            image.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning(f"[yellow]Skipping DVD screenshot {image} because its output path could not be cleared ({error}).[/yellow]")
+        else:
+            ready_tasks.append(task)
+    if not ready_tasks:
+        return [(task[0], None) for task in tasks]
+
+    meta = ready_tasks[0][4]
+    source = cast(Any, ffmpeg).input(ready_tasks[0][1], **({"threads": 1} if ffmpeg_limit else {}))
+    branches = "".join(f"[dvd_source{i}]" for i in range(len(ready_tasks)))
+    graph = [f"[0:v:0]split={len(ready_tasks)}{branches}"]
+    outputs = []
+    for branch, task in enumerate(ready_tasks):
+        _index, _input_file, image, seek_time_str, task_meta, width, height, w_sar, h_sar, *_title = task
+        seek_time = float(seek_time_str)
+        vf_chain = dvd_capture_filters(task_meta, seek_time, width, height, w_sar, h_sar)
+        graph.append(f"[dvd_source{branch}]trim=start={seek_time}:duration=1,setpts=PTS-STARTPTS,{vf_chain}[dvd_image{branch}]")
+        outputs.append(source.output(image, map=f"[dvd_image{branch}]", vframes=1, compression_level=ffmpeg_compression, pred="mixed", update=1, threads=1))
+    command = (
+        cast(Any, ffmpeg)
+        .merge_outputs(*outputs)
+        .global_args(
+            "-filter_complex",
+            ";".join(graph),
+            "-filter_complex_threads",
+            "1",
+            "-y",
+            "-loglevel",
+            "verbose" if meta.ffdebug else "error",
+            "-hide_banner",
+        )
+    )
+    logger.info(f"[cyan]Capturing {len(ready_tasks)} DVD screenshot(s) in one sequential VOB decoding pass.[/cyan]")
+    if meta.debug or meta.ffdebug:
+        logger.info(f"FFmpeg command: {' '.join(compile_ffmpeg_command(command))}", extra={"markup": False})
+    latest = max(ready_tasks, key=lambda task: float(task[3]))
+    returncode = None
+    completed: dict[int, str] = {}
+    try:
+        returncode, _stdout, stderr = await run_dvd_capture(command, latest[2], float(latest[3]))
+        if returncode != 0:
+            logger.error(f"[red]DVD screenshot batch failed:[/red]\n{stderr.decode(errors='replace')}")
+    except Exception as error:
+        logger.error(f"[red]DVD screenshot batch failed: {error}[/red]")
+    finally:
+        for task in ready_tasks:
+            index, image = task[0], task[2]
+            output = Path(image)
+            if output.is_file() and (returncode == 0 or dvd_screenshot_has_content(output)):
+                completed[index] = image
+            else:
+                try:
+                    output.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.warning(f"[yellow]Could not clean up DVD screenshot {image} ({error}).[/yellow]")
+    return [(task[0], completed.get(task[0])) for task in tasks]
+
+
+async def capture_dvd_screenshot(task: DvdCaptureTask, *, vob_fallback: bool = True) -> tuple[int, str | None]:
     index, input_file, image, seek_time_str, meta, width, height, w_sar, h_sar, *title_option = task
     dvd_title = title_option[0] if title_option else None
     seek_time = float(seek_time_str)
 
+    if dvd_title is None:
+        return (await capture_dvd_batch([task]))[0]
+
+    returncode = None
     try:
-        loglevel = "verbose" if meta.ffdebug else "quiet"
-        # Build filter chain
-        vf_filters: list[str] = []
-        if w_sar != 1 or h_sar != 1:
-            scaled_w = round_to_even(width * w_sar)
-            scaled_h = round_to_even(height * h_sar)
-            vf_filters.append(f"scale={scaled_w}:{scaled_h}")
+        Path(image).unlink(missing_ok=True)
+        loglevel = "verbose" if meta.ffdebug else "error"
+        vf_chain = dvd_capture_filters(meta, seek_time, width, height, w_sar, h_sar)
 
-        vf_filters.extend(overlay_filters(default_config, meta, seek_time, False, dvd=True))
-
-        # Build command
-        # Always ensure at least format filter is present for PNG compression to work
-        if not vf_filters:
-            vf_filters.append("format=rgb24")
-        vf_chain = ",".join(vf_filters)
-
-        # Build ffmpeg-python command and run via run_ffmpeg
-        input_options: dict[str, Any] = {}
-        output_options: dict[str, Any] = {"ss": str(seek_time)}
-        source = input_file
-        if dvd_title is not None:
-            input_options.update(format="dvdvideo", title=dvd_title, ss=str(seek_time))
-            output_options.clear()
-            source = str(Path(input_file.removeprefix("concat:").split("|", 1)[0]).parent)
+        source = str(Path(input_file.removeprefix("concat:").split("|", 1)[0]).parent)
         info_command: Any = (
             cast(Any, ffmpeg)
-            .input(source, **input_options)
-            .output(image, vframes=1, vf=vf_chain, compression_level=ffmpeg_compression, pred="mixed", update=1, **output_options)
+            .input(source, format="dvdvideo", title=dvd_title, ss=str(seek_time))
+            .output(image, vframes=1, vf=vf_chain, compression_level=ffmpeg_compression, pred="mixed", update=1)
             .global_args("-y", "-loglevel", loglevel, "-hide_banner")
         )
 
-        if loglevel == "verbose" or (meta and meta.debug):
+        if meta.ffdebug or meta.debug:
             logger.info(f"[cyan]FFmpeg command: {' '.join(compile_ffmpeg_command(info_command))}[/cyan]")
 
-        returncode, _stdout, stderr = await run_ffmpeg(info_command)
+        returncode, _stdout, stderr = await run_dvd_capture(info_command, image, seek_time)
 
-        if returncode != 0 and dvd_title is not None:
-            logger.warning(f"[yellow]DVD title capture failed at {seek_time}s; retrying with VOB decoding.[/yellow]")
-            Path(image).unlink(missing_ok=True)
-            fallback_command: Any = (
-                cast(Any, ffmpeg)
-                .input(input_file)
-                .output(image, ss=str(seek_time), vframes=1, vf=vf_chain, compression_level=ffmpeg_compression, pred="mixed", update=1)
-                .global_args("-y", "-loglevel", loglevel, "-hide_banner")
-            )
-            returncode, _stdout, stderr = await run_ffmpeg(fallback_command)
-
-        if returncode != 0:
-            logger.error(f"[red]Error capturing screenshot for {input_file} at {seek_time}s:[/red]\n{stderr.decode(errors='replace')}")
-            return (index, None)
-
-        if Path(image).exists():
+        if returncode == 0 and Path(image).is_file():
             return (index, image)
-        logger.info(f"[red]Screenshot creation failed for {image}[/red]")
-        return (index, None)
-
+        logger.warning(f"[yellow]DVD title capture failed at {seek_time}s: {stderr.decode(errors='replace')}[/yellow]")
     except Exception as e:
         logger.error(f"[red]Error capturing screenshot for {input_file} at {seek_time}s: {e}[/red]")
-        return (index, None)
+    finally:
+        if returncode != 0:
+            try:
+                Path(image).unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning(f"[yellow]Could not clean up DVD screenshot {image} ({error}).[/yellow]")
+    if vob_fallback:
+        return (await capture_dvd_batch([task]))[0]
+    return (index, None)
+
+
+async def run_dvd_capture(command: Any, image: str, seek_time: float) -> tuple[int | None, bytes, bytes]:
+    """Bound each DVD capture attempt and report long sequential VOB decoding."""
+    timeout = _positive_config_int("dvd_screenshot_timeout", 1800)
+    started = time.monotonic()
+    capture_task = asyncio.create_task(run_ffmpeg(command))
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                done, _pending = await asyncio.wait({capture_task}, timeout=DVD_CAPTURE_STATUS_INTERVAL)
+                if done:
+                    return capture_task.result()
+                elapsed = int(time.monotonic() - started)
+                logger.info(
+                    f"[yellow]Still capturing DVD screenshot {Path(image).name} at {seek_time:g}s "
+                    f"({elapsed}s elapsed, {timeout}s limit). When using VOB fallback, decoding reads from the start of the title.[/yellow]"
+                )
+    except TimeoutError:
+        message = f"DVD screenshot capture timed out after {timeout}s at {seek_time:g}s. Increase DEFAULT.dvd_screenshot_timeout for slow storage or decoding."
+        logger.warning(f"[yellow]{message}[/yellow]")
+        return -1, b"", message.encode()
+    finally:
+        if not capture_task.done():
+            capture_task.cancel()
+        # Wait without forwarding another cancellation into FFmpeg's cleanup.
+        cancellation: asyncio.CancelledError | None = None
+        while not capture_task.done():
+            try:
+                await asyncio.wait({capture_task})
+            except asyncio.CancelledError as error:
+                cancellation = error
+        if cancellation is not None:
+            raise cancellation
+        with contextlib.suppress(asyncio.CancelledError):
+            capture_task.result()
 
 
 async def extract_embedded_cover_from_audiobook(meta: Meta, dest_path: str, confirmed_only: bool = False) -> bool:
@@ -2642,7 +2727,7 @@ async def screenshots(
 
             for attempt in range(1, retry_attempts + 1):
                 if attempt == 1 and original_time is not None:
-                    seen_times: set[float] = set()
+                    seen_times: set[float] = {float(original_time)}
                     for offset in retry_offsets:
                         adjusted_time = max(0.0, float(original_time) + offset)
                         if adjusted_time in seen_times:
@@ -3165,14 +3250,35 @@ async def get_frame_info(path: str, ss_time: str | float, meta: Meta, dvd_title:
         return {"frame_type": "Unknown", "frame_number": int(float(ss_time) * (meta.frame_rate if meta.frame_rate is not None else 24.0))}
 
 
-# FFmpeg capability results, shared across inputs. Only results where at least
-# one tonemapping path decoded the input are stored here: a successful zscale
-# probe proves the input is readable, so a libplacebo failure next to it is an
-# FFmpeg/Vulkan capability limit rather than a problem with that video.
-_libplacebo_compatibility_cache: dict[tuple[str, str, float], tuple[bool, bool]] = {}
-# Results where every probe failed may be caused by the input itself (corrupt
-# file, bad seek point), so they are only reused for that same input.
-_libplacebo_input_failure_cache: dict[tuple[str, str, float, str], tuple[bool, bool]] = {}
+type _LibplaceboVideoIdentity = tuple[str, int | None, int | None]
+type _LibplaceboCacheKey = tuple[str, str, float, _LibplaceboVideoIdentity]
+_LIBPLACEBO_CACHE_MAX_ENTRIES = 64
+
+# Tonemapping probe results are input-dependent (e.g., Dolby Vision Profile 5 or
+# untagged HDR streams can fail zscale=transfer=linear even when standard HDR10
+# files succeed, and libplacebo failures can be input-specific), so cache entries
+# are scoped to the video file identity as well as the FFmpeg binary and config.
+_libplacebo_compatibility_cache: dict[_LibplaceboCacheKey, tuple[bool, bool]] = {}
+# Results where every probe failed may be caused by a bad seek point on that
+# video, so they are only reused for that exact video and seek timestamp.
+_libplacebo_input_failure_cache: dict[tuple[str, str, float, _LibplaceboVideoIdentity, str], tuple[bool, bool]] = {}
+
+
+def _libplacebo_video_identity(path: str) -> _LibplaceboVideoIdentity:
+    """Return a stable cache identity for a video file (resolved path, size, mtime)."""
+    resolved_path = Path(path).resolve()
+    normalized_path = os.path.normcase(str(resolved_path))
+    try:
+        stat_result = resolved_path.stat()
+    except OSError:
+        return (normalized_path, None, None)
+    return (normalized_path, stat_result.st_size, stat_result.st_mtime_ns)
+
+
+def _store_libplacebo_compatibility(cache_key: _LibplaceboCacheKey, result: tuple[bool, bool]) -> None:
+    if cache_key not in _libplacebo_compatibility_cache and len(_libplacebo_compatibility_cache) >= _LIBPLACEBO_CACHE_MAX_ENTRIES:
+        _libplacebo_compatibility_cache.pop(next(iter(_libplacebo_compatibility_cache)))
+    _libplacebo_compatibility_cache[cache_key] = result
 
 
 def clear_libplacebo_compatibility_cache() -> None:
@@ -3188,9 +3294,12 @@ async def check_libplacebo_compatibility(
         return False, False
 
     ffmpeg_path = configured_binary("ffmpeg_path", {"DEFAULT": default_config}) or "ffmpeg"
-    cache_key = (ffmpeg_path, algorithm, desat)
-    input_cache_key = (*cache_key, os.path.normcase(str(Path(path).absolute())))
-    cached = _libplacebo_compatibility_cache.get(cache_key) or _libplacebo_input_failure_cache.get(input_cache_key)
+    video_identity = _libplacebo_video_identity(path)
+    cache_key: _LibplaceboCacheKey = (ffmpeg_path, algorithm, desat, video_identity)
+    input_cache_key = (*cache_key, ss_time)
+    cached = _libplacebo_compatibility_cache.get(cache_key)
+    if cached is None:
+        cached = _libplacebo_input_failure_cache.get(input_cache_key)
     if cached is not None:
         return cached
 
@@ -3233,7 +3342,10 @@ async def check_libplacebo_compatibility(
         else:
             vf_chain = f"zscale=transfer=linear,tonemap=tonemap={algorithm}:desat={desat},zscale=transfer=bt709,format=rgb24"
             info_cmd: Any = (
-                cast(Any, ffmpeg).input(path, ss=ss_time).output("-", format="null", vframes=1, vf=vf_chain, pix_fmt="rgb24").global_args("-y", "-loglevel", "quiet")
+                cast(Any, ffmpeg)
+                .input(path, ss=ss_time)
+                .output("-", format="null", map="0:v:0", an=None, sn=None, vframes=1, vf=vf_chain, pix_fmt="rgb24")
+                .global_args("-y", "-loglevel", "quiet")
             )
 
         if loglevel == "verbose" or (meta and meta.debug):
@@ -3249,16 +3361,19 @@ async def check_libplacebo_compatibility(
     if is_libplacebo_compatible:
         logger.debug("[green]libplacebo compatibility test succeeded[/green]")
         result = (True, True)
-        _libplacebo_compatibility_cache[cache_key] = result
+        _store_libplacebo_compatibility(cache_key, result)
         return result
     can_hdr = await run_check(w_sar, h_sar, width, height, path, ss_time, image_path, loglevel, meta, try_libplacebo=False)
     if can_hdr:
         logger.debug("[yellow]libplacebo compatibility test failed, but zscale HDR tonemapping is compatible[/yellow]")
         result = (False, True)
-        _libplacebo_compatibility_cache[cache_key] = result
+        _store_libplacebo_compatibility(cache_key, result)
         return result
     result = (False, False)
-    # Not cached globally: a bad input must not disable tonemapping for later videos.
+    # Not stored in the per-video success cache: a bad seek point must not
+    # disable tonemapping for other timestamps on the same video.
+    # Keep only the most recent failed seek for immediate retries.
+    _libplacebo_input_failure_cache.clear()
     _libplacebo_input_failure_cache[input_cache_key] = result
     return result
 
@@ -3345,6 +3460,18 @@ async def get_image_host(meta: Meta) -> str | None:
     return None
 
 
+def screenshot_capture_skipped(meta: Meta) -> bool:
+    """Return True when this run skips screenshot capture (--skip-screens).
+
+    The upload preview skips capture this way instead of --screens 0, so
+    meta.screens keeps the configured count that tracker rules check.
+    """
+    if not meta.skip_screens:
+        return False
+    logger.debug("[cyan]Skipping screenshot capture (--skip-screens).[/cyan]")
+    return True
+
+
 class TakeScreensManager:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
@@ -3371,6 +3498,8 @@ class TakeScreensManager:
         cleanup_after_capture: bool = True,
         capture_group: str | None = None,
     ) -> list[Path]:
+        if screenshot_capture_skipped(meta):
+            return []
         return await disc_screenshots(
             meta, filename, bdinfo, folder_id, base_dir, use_vs, image_list, ffdebug, num_screens, force_screenshots, cleanup_after_capture, capture_group
         )
@@ -3388,11 +3517,11 @@ class TakeScreensManager:
         retry_cap: bool = False,
         cleanup_after_capture: bool = True,
     ) -> None:
+        if screenshot_capture_skipped(meta):
+            return
         await dvd_screenshots(meta, disc_num, num_screens, retry_cap, cleanup_after_capture)
 
-    async def capture_dvd_screenshot(
-        self, task: tuple[int, str, str, str, Meta, float, float, float, float] | tuple[int, str, str, str, Meta, float, float, float, float, int | None]
-    ) -> tuple[int, str | None]:
+    async def capture_dvd_screenshot(self, task: DvdCaptureTask) -> tuple[int, str | None]:
         return await capture_dvd_screenshot(task)
 
     async def screenshots(
@@ -3408,6 +3537,8 @@ class TakeScreensManager:
         cleanup_after_capture: bool = True,
         capture_group: str | None = None,
     ) -> list[str] | None:
+        if screenshot_capture_skipped(meta):
+            return []
         return await screenshots(path, filename, folder_id, base_dir, meta, num_screens, force_screenshots, manual_frames, cleanup_after_capture, capture_group)
 
     def xxx_contact_sheet_settings(self) -> tuple[int, int, int]:
@@ -3417,6 +3548,8 @@ class TakeScreensManager:
         return xxx_contact_sheet_animation_settings()
 
     async def xxx_contact_sheets(self, paths: list[str], folder_id: str, base_dir: str, meta: Meta, capture_group: str = "main", extra_screens: int = 0) -> list[str]:
+        if screenshot_capture_skipped(meta):
+            return []
         return await xxx_contact_sheets(paths, folder_id, base_dir, meta, capture_group, extra_screens)
 
     async def xxx_fallback_cover(self, paths: list[str], folder_id: str, base_dir: str, meta: Meta, random_frame: bool = False) -> str | None:
@@ -3427,6 +3560,8 @@ class TakeScreensManager:
 
     async def ebook_page_screenshots(self, path: str, filename: str, folder_id: str, base_dir: str, meta: Meta) -> list[str]:
         """Capture only book pages, leaving cover and banner to the later upload stage."""
+        if screenshot_capture_skipped(meta):
+            return []
         return await generate_ebook_screenshots(path, filename, folder_id, base_dir, meta, meta.screens, artwork=False)
 
     async def capture_screenshot(self, args: tuple[int, str, float, str, float, float, float, float, str, bool, Meta]) -> tuple[int, str | None] | None:
