@@ -4,16 +4,18 @@ import re
 from collections.abc import Sequence
 from typing import Any, cast
 
-from src.animez_labels import episode_ranges, mask_series_title, release_group
+from src.animez_labels import episode_ranges, mask_series_title, release_groups
 from src.dupe_checking import DupeEntry, DupeInput
 from src.meta import Meta
 from src.slot_rules.models import SlotDecision, Verdict
 from src.slot_rules.pages import TRANSCRIBED
 
 
-class _AnimeZEntry(DupeEntry, total=False):
+class AnimeZEntry(DupeEntry, total=False):
     # Subsequent duplicate checks parse the original display name again.
     title: str
+    group_uncertain: bool
+    group_inferred: bool
 
 
 def _number(value: object) -> int | None:
@@ -26,10 +28,30 @@ def _label(value: Any) -> str:
     return str(value or "").strip()
 
 
-def evidence(row: dict[str, Any]) -> DupeEntry:
+def _ownership(row: dict[str, Any], name: str) -> AnimeZEntry:
+    # Normalized results can be checked again without the second release
+    # label. Never infer a winner from the surviving display name alone.
+    group = _label(row.get("release_group")) or _label(row.get("group"))
+    uncertain = bool(row.get("group_uncertain"))
+    inferred = bool(row.get("group_inferred"))
+    if not uncertain and (not group or inferred):
+        for label in dict.fromkeys((name, _label(row.get("release_name")))):
+            for candidate in release_groups(label):
+                if group and group.casefold() != candidate.casefold():
+                    return {"group": None, "group_uncertain": True, "group_inferred": True}
+                group = group or candidate
+                inferred = True
+    result: AnimeZEntry = {"group": None if uncertain else group or None}
+    if uncertain:
+        result["group_uncertain"] = True
+    if inferred:
+        result["group_inferred"] = True
+    return result
+
+
+def evidence(row: dict[str, Any]) -> AnimeZEntry:
     name = str(row.get("name") or row.get("release_name") or row.get("title") or "")
     resolution = re.search(r"\b(2160|1080|720|576|480)p?\b", _label(row.get("resolution") or row.get("res")), re.I) or re.search(r"\b(2160|1080|720|576|480)p\b", name, re.I)
-    group = _label(row.get("release_group")) or _label(row.get("group")) or release_group(name)
     collection = _label(row.get("collection_type") or row.get("collection"))
     start = _number(row.get("episode_start"))
     end = _number(row.get("episode_end"))
@@ -42,14 +64,15 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     # The series title can also be the display name on a later pass through
     # evidence(). No catalog text field proves coverage with just a number.
     title = _label(row.get("title"))
-    keep_title = False
-    for label in (row.get("name"), row.get("release_name"), row.get("title")):
+    masked_title = False
+    for field in ("name", "release_name", "title"):
+        if field == "title" and masked_title:
+            continue
+        label = row.get(field)
         if not isinstance(label, str):
             continue
-        if keep_title and label == title:
-            continue
         if title and title[-1].isdigit() and (masked := mask_series_title(label, title)):
-            keep_title |= label == name
+            masked_title |= label == name
             label = masked
         for coverage in episode_ranges(label, allow_isolated_number=False):
             if coverage is None:
@@ -68,20 +91,48 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
         uncertain |= start != end
     if collection.lower() == "batch" and start == end:
         uncertain = True
-    result: _AnimeZEntry = {
+    result: AnimeZEntry = {
         "name": name,
         "anime_id": _number(row.get("anime_id")),
         "res": f"{resolution[1]}p" if resolution else None,
-        "group": group or None,
         "collection": collection or None,
         "episode_start": start,
         "episode_end": end,
     }
+    result.update(_ownership(row, name))
     if uncertain:
         result["coverage_uncertain"] = True
-    if keep_title:
+    if masked_title:
         result["title"] = title
     return result
+
+
+def merge_evidence(prior: AnimeZEntry, entry: AnimeZEntry) -> AnimeZEntry:
+    """Keep the first display name and all conflicting evidence for one torrent ID."""
+    uncertain = (
+        entry.get("coverage_uncertain")
+        or prior.get("coverage_uncertain")
+        or any(entry.get(field) is not None and prior.get(field) not in (None, entry.get(field)) for field in ("episode_start", "episode_end", "collection"))
+    )
+    starts = [start for item in (prior, entry) if (start := item.get("episode_start")) is not None]
+    ends = [end for item in (prior, entry) if (end := item.get("episode_end")) is not None]
+    merged = cast(AnimeZEntry, {**entry, **{k: v for k, v in prior.items() if v is not None and v != ""}})
+    merged.update(episode_start=min(starts, default=None), episode_end=max(ends, default=None), coverage_uncertain=bool(uncertain))
+
+    # Compare like sources. A consistent API group outranks any tags,
+    # including conflicting ones, but conflicting API groups stay unknown.
+    sources = [item for item in (prior, entry) if item.get("group") or item.get("group_uncertain")]
+    explicit = [item for item in sources if not item.get("group_inferred")]
+    if explicit:
+        merged.pop("group_inferred", None)
+    owners = explicit or sources
+    groups = [group for item in owners if (group := item.get("group"))]
+    if len({group.casefold() for group in groups}) > 1 or any(item.get("group_uncertain") for item in owners):
+        merged.update(group=None, group_uncertain=True)
+    elif groups:
+        merged.pop("group_uncertain", None)
+        merged["group"] = min(groups)
+    return merged
 
 
 def conflicts(dupes: Sequence[DupeInput], meta: Meta) -> list[DupeEntry]:

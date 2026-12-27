@@ -882,6 +882,7 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
         ("Example 2nd Season", "0{}.mkv"),
         ("Example 2ndSeason", "0{}.mkv"),
         ("Example S02v2 [1080p]", "0{}.mkv"),
+        ("Example \uff33\uff10\uff12 \u3010BD 1080p\u3011", "0{}.mkv"),
         ("Example S02 [BD] [1080p] [Group]", "0{}.mkv"),
         ("Example", "Example 2nd Season - 0{}.mkv"),
         ("Example", "Example 2ndSeason - 0{}.mkv"),
@@ -1163,23 +1164,24 @@ async def test_merge_animez_searches_by_id(native_job, native_tracker, native_ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name, tag, group",
+    "name, tag, group, release_name",
     [
-        ("Example - 02-03 [1920 \u00d7 1080p] [Group]", "Group", "Group"),
-        ("Example - 02-03 [Group] [1920 \u00d7 1080p]", "Group", "Group"),
-        ("Example - 02-03 [1920 \u00d7 1080p] [Unknown Team] [Group]", "Group", None),
-        ("Example - 02-03 [1920 \u00d7 1080p] [Dual Audio]", "Group", None),
-        ("[Team-2] Example - 02-03 [Other] [1920 \u00d7 1080p]", "Team-2", None),
-        ("[Team-2] Example - 02-03 [1920 \u00d7 1080p]", "Team-2", "Team-2"),
+        ("Example - 02-03 [1920 \u00d7 1080p] [Group]", "Group", "Group", None),
+        ("Example - 02-03 [Group] [1920 \u00d7 1080p]", "Group", "Group", None),
+        ("Example - 02-03 [1920 \u00d7 1080p] [Unknown Team] [Group]", "Group", None, None),
+        ("Example - 02-03 [1920 \u00d7 1080p] [Dual Audio]", "Group", None, None),
+        ("[Team-2] Example - 02-03 [Other] [1920 \u00d7 1080p]", "Team-2", None, None),
+        ("[Team-2] Example - 02-03 [1920 \u00d7 1080p]", "Team-2", "Team-2", None),
+        ("Example - 02-03 [Other] [1920 \u00d7 1080p]", "Team-2", None, "[Team-2] Example - 02-03 [Other] [1920 \u00d7 1080p]"),
     ],
 )
-async def test_prior_ona_group_ownership_stops_unattended_single(native_job, native_tracker, native_catalog, animez_transport, name, tag, group):
+async def test_prior_ona_group_ownership_stops_unattended_single(native_job, native_tracker, native_catalog, animez_transport, name, tag, group, release_name):
     _, requests, replies, _ = animez_transport
     native_job.season, native_job.episode, native_job.unattended = "S01", "E04", True
     native_job.tag = f"-{tag}"
     native_job.name = f"Example S01E04 1080p WEB-DL-{tag}"
     native_catalog["animes"][0].update(format="ONA")
-    native_catalog["torrents"] = [{"id": 101, "anime_id": 42, "name": name, "collection_type": "Batch"}]
+    native_catalog["torrents"] = [{"id": 101, "anime_id": 42, "name": name, "release_name": release_name, "collection_type": "Batch"}]
     replies["/search"] = httpx.Response(200, json=native_catalog)
     (entry,) = await native_tracker.search_existing(native_job)
     assert (entry["group"], entry["res"]) == (group, "1080p")
@@ -1260,13 +1262,82 @@ def test_digits_in_release_group_names_do_not_imply_coverage(group):
 
 
 def test_explicit_group_wins_and_ambiguous_tags_are_not_guessed():
+    from src.animez_labels import release_group
     from src.slot_rules.trackers.animez import evidence
 
     name = "Example [Group] [Other]"
+    assert release_group(name) is None
+    assert release_group("Example [Group] [group] [1080p]") == "Group"
     assert evidence({"name": name})["group"] is None
     assert evidence({"name": "Example [Group] [group]"})["group"] == "Group"
     assert evidence({"name": name, "release_group": {"name": "Explicit"}})["group"] == "Explicit"
     assert evidence({"name": name, "group": "Explicit"})["group"] == "Explicit"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        ("[Other]", "[Team-2]", None),
+        ("[Other]", "[Team-2] [Other]", None),
+        ("[Team-2]", "[TEAM-2] [1080p]", "team-2"),
+        ("[1920 \u00d7 1080p]", "[Team-2]", "team-2"),
+    ],
+)
+def test_group_inference_considers_both_release_labels(reverse, left, right, expected):
+    from src.slot_rules.trackers.animez import evidence
+
+    first, second = (right, left) if reverse else (left, right)
+    row = {"name": f"Example - 02-03 {first}", "release_name": f"Example - 02-03 {second}"}
+    entry = evidence(row)
+    assert (entry["group"].casefold() if entry["group"] else None) == expected
+    assert bool(entry.get("group_uncertain")) == (expected is None)
+    assert evidence(dict(entry)) == entry
+    for key in ("group", "release_group"):
+        explicit = evidence({**row, key: {"name": "Explicit"}})
+        assert explicit["group"] == "Explicit" and not explicit.get("group_uncertain")
+
+
+def test_new_release_label_can_contradict_previous_inference():
+    from src.slot_rules.trackers.animez import evidence
+
+    entry = evidence({"name": "Example - 02-03 [Other]"})
+    updated = evidence({**entry, "release_name": "[Team-2] Example - 02-03"})
+    assert updated["group"] is None and updated["group_uncertain"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        ({"name": "[Team-2] Example - 02-03"}, {"name": "Example - 02-03 [Other]"}, None),
+        ({"release_name": "[Team-2] Example - 02-03 [Other]"}, {"name": "Example - 02-03 [Other]"}, None),
+        ({"release_group": {"name": "Team-2"}}, {"group": "Other"}, None),
+        ({"release_group": {"name": "Other"}}, {"name": "[Team-2] Example - 02-03"}, "Other"),
+        ({"release_group": "Other"}, {"group": {"label": "Other"}}, "Other"),
+    ],
+)
+async def test_search_order_cannot_change_group_ownership(native_job, native_tracker, native_catalog, monkeypatch, reverse, left, right, expected):
+    from src.slot_rules.trackers.animez import conflicts, evidence
+
+    native_job.season, native_job.episode, native_job.tag = "S01", "E04", "-Team-2"
+    native_catalog["animes"][0].update(format="ONA", title_romaji="Preferred")
+    base = {"id": 100, "anime_id": 42, "name": "Example - 02-03", "resolution": "1080p", "collection_type": "Batch"}
+    first, second = (right, left) if reverse else (left, right)
+    native_catalog["torrents"] = [{**base, **first}]
+    # The repeated first row must not restore ownership after a conflict.
+    preferred = {"torrents": [{**base, **second}, {**base, **first}]}
+    monkeypatch.setattr(AnimeZ, "search", AsyncMock(side_effect=[native_catalog, preferred]))
+    (entry,) = await native_tracker.search_existing(native_job)
+    for row in (entry, evidence(dict(entry))):
+        assert row["group"] == expected
+        assert bool(row.get("group_uncertain")) == (expected is None)
+        assert not row.get("coverage_uncertain")
+        if expected is None:
+            assert conflicts([row], native_job)[0]["needs_review"]
+        else:
+            assert not conflicts([row], native_job)
 
 
 @pytest.mark.asyncio
@@ -1785,12 +1856,18 @@ async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job,
         ({"episode_start": 2, "episode_end": 3, "name": "Example Season 1 \u2014 02-04 [Group]"}, 4),
         ({"episode_start": 2, "episode_end": 3, "name": "Example S01 \u2013 02 [Group]"}, 3),
         ({"episode_start": 2, "episode_end": 3, "name": "Example S01 - 04 [Group]"}, 3),
+        ({"episode_start": 2, "episode_end": 2, "collection_type": "Single", "title": "Example S01 - 04", "name": "[Group] Example S01 - 04 (2021) [1080p]"}, 2),
         ({"episode_start": 2, "episode_end": 3, "name": "Example", "release_name": "Example Episodes: [02 to 04]"}, 3),
         ({"episode_start": 2, "episode_end": 3, "name": "Example - 02-03 (BD 1080p) + ?"}, 3),
         *[
             ({"episode_start": 2, "episode_end": 3, "collection_type": "Batch", "name": f"Example {label} [Group]"}, end)
             for label, end in (
                 ("[2023] - 04", 4),
+                ("2024 - 04", 4),
+                ("2024 - 04v2", 4),
+                ("2024 - 04END", 4),
+                ("2024 - 04\u8a71", 4),
+                ("\uff33\uff10\uff11\uff25\uff10\uff12\uff5e\uff25\uff10\uff14", 4),
                 ("[2023] - 02 + 04", 3),
                 ("02-04END", 4),
                 ("02-04\u8a71", 4),
@@ -1969,7 +2046,9 @@ def test_bare_episode_ranges_exclude_numbers_in_names(name):
         "[2023 \u2013 24]",
         "[2023-2024]",
         "[2023 to 24]",
-        "2023 \u2013 24",
+        "2023\u201324",
+        "2023-23",
+        "2023 - 2024",
         "2023-2024",
         "- 2023",
     ],
@@ -2008,6 +2087,24 @@ def test_closed_year_does_not_consume_following_episode(year):
     assert list(episode_ranges(f"Example {year} - 02 + 04 [Group]")) == [(2, 2, True)]
 
 
+@pytest.mark.parametrize("operand", ["04", "04v2", "04END", "04FINAL", "04\u8a71", "04\u96c6", "25v2", "25END", "25\u8a71", "25\u96c6"])
+@pytest.mark.parametrize("pattern", ["2024 - {}", "2024-{}", "[2024 - {}]", "(2024-{})"])
+def test_year_must_not_consume_an_episode(operand, pattern):
+    from src.slot_rules.trackers.animez import evidence
+
+    name = f"Example {pattern.format(operand)} [Group]"
+    entry = evidence({"name": name, "episode_start": 2, "episode_end": 3})
+    assert entry["coverage_uncertain"]
+    assert evidence(dict(entry)) == entry
+
+
+@pytest.mark.parametrize("expression", ["2023 \u2013 24", "2024 - 25", "2024 - 1999", "(2024-2023)", "[2024-23]", "2024 - 04 - 02-03"])
+def test_only_unambiguous_forward_year_ranges_are_metadata(expression):
+    from src.animez_labels import episode_ranges
+
+    assert list(episode_ranges(f"Example {expression} [Group]"))
+
+
 @pytest.mark.parametrize("field", ["name", "release_name"])
 @pytest.mark.parametrize("title", ["86", "Series 86"])
 @pytest.mark.parametrize("prefix", ["", "[Group] ", "(BD 1080p) ", "[Team-2](2021) [1080p] ", "\u3010Group\u3011 "])
@@ -2041,6 +2138,37 @@ def test_numeric_title_prefix_cannot_hide_its_own_episode_evidence(title):
     entry = evidence({"title": title, "name": f"[Group] {title} - 02", "episode_start": 2, "episode_end": 2})
     assert entry["coverage_uncertain"]
     assert evidence(dict(entry)).get("coverage_uncertain")
+
+
+@pytest.mark.parametrize("field", ["name", "release_name"])
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Example S01 - 04",
+        "Example S01-04",
+        "Example Season 1 - 04",
+        "Example \uff33\uff10\uff11 \uff0d \uff10\uff14",
+        "Example 2024 - 04",
+        "Example - 04",
+        "Example #04",
+        "Example + 04",
+        "Example & 04",
+        "Example / 04",
+        "Example \uff1a 04",
+        "Example\u300104",
+    ],
+)
+def test_release_title_cannot_be_masked_as_a_numeric_series_title(native_job, field, title):
+    from src.animez_labels import mask_series_title
+    from src.slot_rules.trackers.animez import conflicts, evidence
+
+    native_job.episode, native_job.tv_pack = "E04-E05", True
+    label = f"[Group] {title} (2021) [1080p]"
+    assert mask_series_title(label, title) is None
+    row = {"title": title, field: label, "episode_start": 2, "episode_end": 2, "collection_type": "Single"}
+    entry = evidence(row)
+    assert entry["coverage_uncertain"]
+    assert conflicts([entry], native_job)[0]["needs_review"]
 
 
 @pytest.mark.parametrize("prefix", ["[04]", "(0004)", "[Ep04]", "[06-02]", "[02-04Unknown]"])
@@ -2392,7 +2520,7 @@ def test_unparsed_episode_continuation_requires_review(native_job, suffix):
 
 
 @pytest.mark.parametrize("wrapper", ["\u3010\u3011", "\uff3b\uff3d", "\u300c\u300d", "\u300e\u300f", "\u3014\u3015", "\u3008\u3009", "\u300a\u300b", "\uff08\uff09"])
-@pytest.mark.parametrize("delimiter", ["+", "\uff0b", "\uff06", "\uff0c", "\uff0d", "\uff5e", "\uff1a"])
+@pytest.mark.parametrize("delimiter", ["+", "\uff0b", "\uff06", "\uff0c", "\uff0d", "\uff5e", "\uff1a", "\u3001"])
 def test_unicode_season_wrappers_and_delimiters(wrapper, delimiter):
     from src.animez_labels import season_labels
 
@@ -2419,6 +2547,9 @@ def test_unicode_season_wrappers_and_delimiters(wrapper, delimiter):
         ("Example S01 (1080p) + 02", "0{}.mkv"),
         ("Example S01 (BD 1080p) + 02", "0{}.mkv"),
         ("Example S01 \u3010BD 1080p\u3011 + 02", "0{}.mkv"),
+        ("Example S01 \u3010BD 1080p\u3011\u300102", "0{}.mkv"),
+        ("Example S01 \u3010BD 1080p\u3011\uff0b\uff33\uff10\uff12", "0{}.mkv"),
+        ("Example \uff33\uff10\uff12 \u3010BD 1080p\u3011", "0{}.mkv"),
         ("Example S01 \uff08BD 1080p\uff09 + 02", "0{}.mkv"),
         ("Example S01 \u300e\uff08BD 1080p\uff09\u300f \uff0b \u301002\u3011", "0{}.mkv"),
         ("Example S01 (BD 1080p FLAC 2ch) + 02", "0{}.mkv"),

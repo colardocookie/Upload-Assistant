@@ -25,7 +25,7 @@ from src.exceptions import TrackerRuleError
 from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer
 from src.meta import Meta
 from src.slot_rules.profile import language_code
-from src.slot_rules.trackers.animez import conflicts, evidence
+from src.slot_rules.trackers.animez import AnimeZEntry, conflicts, evidence, merge_evidence
 from src.trackers.animez import (
     FORMATS,
     MAX_TORRENT,
@@ -908,7 +908,7 @@ class AnimeZTracker:
                 raise AnimeZUploadError("AnimeZ preferred title search did not return a torrent list")
             rows.extend(preferred)
         matches = {record.id for record in records}
-        results: dict[int, DupeEntry] = {}
+        results: dict[int, AnimeZEntry] = {}
         for index, item in enumerate(rows):
             if not isinstance(item, dict):
                 raise AnimeZUploadError("AnimeZ search returned an invalid torrent entry")
@@ -924,20 +924,7 @@ class AnimeZTracker:
             key = torrent_id or -index - 1
             entry = evidence({**row, "anime_id": anime_id or None})
             entry.update(id=torrent_id or None, size=_number(row.get("file_size") or row.get("size")), link=f"{self.torrent_url}{torrent_id}" if torrent_id else None)
-            if key in results:
-                prior = results[key]
-                uncertain = (
-                    entry.get("coverage_uncertain")
-                    or prior.get("coverage_uncertain")
-                    or any(entry.get(field) is not None and prior.get(field) not in (None, entry.get(field)) for field in ("episode_start", "episode_end", "collection"))
-                )
-                # Keep the first display name, but never let search order
-                # shrink the coverage observed for this torrent.
-                starts = [start for item in (prior, entry) if (start := item.get("episode_start")) is not None]
-                ends = [end for item in (prior, entry) if (end := item.get("episode_end")) is not None]
-                entry = cast(DupeEntry, {**entry, **{k: v for k, v in prior.items() if v is not None and v != ""}})
-                entry.update(episode_start=min(starts, default=None), episode_end=max(ends, default=None), coverage_uncertain=bool(uncertain))
-            results[key] = entry
+            results[key] = merge_evidence(results[key], entry) if key in results else entry
         return list(results.values())
 
     async def _lookup_anidb_main_title(self, meta: Meta, record: AnimeZRecord) -> tuple[int, str]:
