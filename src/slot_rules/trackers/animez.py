@@ -4,11 +4,16 @@ import re
 from collections.abc import Sequence
 from typing import Any, cast
 
-from src.animez_labels import episode_ranges
+from src.animez_labels import episode_ranges, release_group
 from src.dupe_checking import DupeEntry, DupeInput
 from src.meta import Meta
 from src.slot_rules.models import SlotDecision, Verdict
 from src.slot_rules.pages import TRANSCRIBED
+
+
+class _AnimeZEntry(DupeEntry, total=False):
+    # Subsequent duplicate checks parse the original display name again.
+    title: str
 
 
 def _number(value: object) -> int | None:
@@ -24,13 +29,7 @@ def _label(value: Any) -> str:
 def evidence(row: dict[str, Any]) -> DupeEntry:
     name = str(row.get("name") or row.get("release_name") or row.get("title") or "")
     resolution = re.search(r"\b(2160|1080|720|576|480)p?\b", _label(row.get("resolution") or row.get("res")), re.I) or re.search(r"\b(2160|1080|720|576|480)p\b", name, re.I)
-    group = _label(row.get("release_group") or row.get("group"))
-    if (
-        not group
-        and (tag := re.search(r"\[([^\]]+)\]", name))
-        and tag[1].casefold() not in {"raw", "dual audio", "multi audio", "english dubbed", "hevc", "10-bit", "hdr10", "hdr10+"}
-    ):
-        group = tag[1]
+    group = _label(row.get("release_group")) or _label(row.get("group")) or release_group(name)
     collection = _label(row.get("collection_type") or row.get("collection"))
     start = _number(row.get("episode_start"))
     end = _number(row.get("episode_end"))
@@ -42,9 +41,16 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
             uncertain = True
     # The series title can also be the display name on a later pass through
     # evidence(). No catalog text field proves coverage with just a number.
+    title = _label(row.get("title"))
+    keep_title = False
     for label in (row.get("name"), row.get("title"), row.get("release_name")):
         if not isinstance(label, str):
             continue
+        # A confirmed numeric title in "86 - 02" is not a range endpoint.
+        # Require a boundary so "8" cannot suppress a reversed "86 - 02".
+        if title and title[-1].isdigit() and label.startswith(title) and re.match(r"[\s_[(]", label[len(title) :]):
+            keep_title |= label == name
+            label = "Title" + label[len(title) :]
         for coverage in episode_ranges(label, allow_isolated_number=False):
             if coverage is None:
                 uncertain = True
@@ -62,7 +68,7 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
         uncertain |= start != end
     if collection.lower() == "batch" and start == end:
         uncertain = True
-    result: DupeEntry = {
+    result: _AnimeZEntry = {
         "name": name,
         "anime_id": _number(row.get("anime_id")),
         "res": f"{resolution[1]}p" if resolution else None,
@@ -73,6 +79,8 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     }
     if uncertain:
         result["coverage_uncertain"] = True
+    if keep_title:
+        result["title"] = title
     return result
 
 
