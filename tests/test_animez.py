@@ -2,10 +2,15 @@
 import gzip
 import hashlib
 import json
+import logging
 import sys
+import tarfile
+import threading
 from http.cookiejar import CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs
 
 import bencodepy
@@ -13,23 +18,32 @@ import httpx
 import pytest
 from PIL import Image
 
-from src import screenshot_manifest, webui_events
-from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_cache, parse_anidb_main_titles, resolve_anidb_main_title
+from src import screenshot_manifest, takescreens, trackerstatus, webui_events
+from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_cache, parse_anidb_main_titles, resolve_anidb_identity, resolve_anidb_main_title
+from src.cogs.redaction import Redaction
+from src.console import current_release_log_path, logger
+from src.cookie_auth import CookieValidator
+from src.dupe_checking import DupeChecker
 from src.exceptions import TrackerRuleError
+from src.manualpackage import _stage_share, _write_archive
 from src.meta import Meta
+from src.torrent_clients import qbittorrent
 from src.torrent_manifest import TorrentManifest
-from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZTracker, AnimeZUploadError
+from src.trackerhandle import recheck_dupes_after_wait
 from src.trackers.animez import main, prepare, verify
+from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZTracker, AnimeZUploadError
 from src.trackersetup import http_trackers, tracker_class_map
 from src.uphelper import UploadHelper
+from web_ui import tracker_retry
+from web_ui.config_store import _redact_config_value
 
 INFO = {b"name": b"Example.mkv", b"length": 12, b"private": 1, b"piece length": 16384, b"pieces": b"x" * 20, b"source": b"UA"}
-FINAL = {**INFO, b"source": b"fictional", b"entropy": 73}
+FINAL = {**INFO, b"source": b"ANIMEZ", b"entropy": 73}
 RECORD: dict[str, Any] = {"anime_id": 42, "mal_id": 123, "title": "Example", "year": 2026, "format_name": "TV"}
 
 
 def write(path: Path, info: dict[bytes, Any], **extra: Any) -> Path:
-    path.write_bytes(bencodepy.encode({b"announce": b"https://tracker.animez.to/announce", b"info": info, **{k.encode(): v for k, v in extra.items()}}))
+    path.write_bytes(bencodepy.encode({b"announce": b"https://tracker.animez.to/announce/sample", b"info": info, **{k.encode(): v for k, v in extra.items()}}))
     return path
 
 
@@ -38,9 +52,10 @@ def test_verify_original_bytes(tmp_path: Path):
     published = write(tmp_path / "final", FINAL)
     before = published.read_bytes()
     expected = hashlib.sha1(bencodepy.encode(FINAL), usedforsecurity=False).hexdigest()
-    assert verify(base, published, source="fictional", expected_hash=expected.upper()) == expected
+    assert verify(base, published, source="ANIMEZ", expected_hash=expected.upper()) == expected
     assert published.read_bytes() == before
-    assert expected != verify(base, base)
+    with pytest.raises(ValueError, match="source"):
+        verify(base, base)
     with pytest.raises(ValueError, match="source"):
         verify(base, published, source="wrong")
     with pytest.raises(ValueError, match="hash"):
@@ -132,6 +147,14 @@ def update(job: Path, **changes: Any):
     path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
 
+def pack(job: Path, start: int, end: int, *additional: str) -> None:
+    info = {key: value for key, value in INFO.items() if key != b"length"}
+    info[b"name"] = b"Example"
+    names = [f"{number:02d}.mkv" for number in range(start, end + 1)]
+    info[b"files"] = [{b"path": [name.encode()], b"length": 6} for name in (*names, *additional)]
+    write(job / "BASE.torrent", info)
+
+
 def test_preview(job: Path):
     preview = prepare(job, **RECORD)
     assert preview["name"] == "Example - 00 (2026) [Group]"
@@ -140,7 +163,9 @@ def test_preview(job: Path):
     update(job, episode="E100")
     assert " - 100 " in prepare(job, **RECORD)["name"]
     update(job, episode="", tv_pack=True)
+    pack(job, 1, 12)
     assert prepare(job, episodes="01-12", **RECORD)["name"] == "Example (Season 02) - 01-12 (2026) [Group]"
+    write(job / "BASE.torrent", INFO)
     update(job, category="MOVIE", tv_pack=False)
     assert prepare(job, **{**RECORD, "format_name": "MOVIE"})["name"] == "Example (2026) [Group]"
 
@@ -177,6 +202,7 @@ def test_missing_assets(job: Path):
 
 def test_cli_preview(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     update(job, episode="E01-E06", tv_pack=True)
+    pack(job, 1, 6)
     argv = ["animez", "prepare", str(job), "--anime-id", "42", "--mal-id", "123", "--title", "Example (2026) [Group]", "--year", "2026", "--format", "ONA"]
     monkeypatch.setattr(sys, "argv", argv)
     main()
@@ -192,7 +218,7 @@ def test_cli_preview(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.
 
 def test_cli_verify(job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     published = write(job / "final.torrent", FINAL)
-    argv = ["animez", "verify", str(job / "BASE.torrent"), str(published), "--source", "fictional"]
+    argv = ["animez", "verify", str(job / "BASE.torrent"), str(published), "--source", "ANIMEZ"]
     monkeypatch.setattr(sys, "argv", argv)
     main()
     assert "Matching payload" in capsys.readouterr().out
@@ -208,6 +234,7 @@ def test_collection_labels_and_title(job: Path):
     with pytest.raises(ValueError, match="Finished TV"):
         prepare(job, airing="finished", **RECORD)
     update(job, episode="E1148-E1186", tv_pack=True, season=33, tag="--ZR-")
+    pack(job, 1148, 1186, "SP01.mkv")
     batch = prepare(job, specials=True, **RECORD)
     assert batch["name"] == "Example (Season 33) - 1148-1186 + Specials (2026) [-ZR-]"
     assert batch["collection"] == "Batch"
@@ -216,6 +243,7 @@ def test_collection_labels_and_title(job: Path):
     with pytest.raises(ValueError, match="remux"):
         prepare(job, extras=True, **RECORD)
     update(job, episode="E01-E12", type="REMUX")
+    pack(job, 1, 12, "NCOP.mkv")
     complete = prepare(job, complete=True, extras=True, **RECORD)
     assert complete["name"] == "Example + Extras (2026) [-ZR-]"
     assert complete["collection"] == "Complete"
@@ -274,12 +302,11 @@ def test_container_rules(job: Path, extension: str):
         prepare(job, **RECORD)
 
 
-
 @pytest.fixture
 def animez_transport():
     requests: list[httpx.Request] = []
     replies: dict[str, httpx.Response | httpx.RequestError] = {}
-    download = bencodepy.encode({b"announce": b"https://tracker.animez.to/announce/test", b"info": FINAL})
+    download = bencodepy.encode({b"announce": b"https://tracker.animez.to/announce/sample", b"info": FINAL})
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "animez.to"
@@ -293,12 +320,20 @@ def animez_transport():
         if path == "/upload":
             return httpx.Response(
                 200,
-                text='<form action="/torrents"><input name="_token" value="fictional"><input name="torrent" type="file"></form>',
+                text="""<form action="/torrents"><input name="_token" value="fictional"><input name="torrent" type="file">
+                <select name="format"><option value="TV">TV</option></select>
+                <select name="resolution"><option value="1080p">1080p</option></select>
+                <select name="rip_type"><option value="WEB-DL">WEB-DL</option></select>
+                <select name="collection_type"><option value="single">Single</option><option value="complete">Complete</option></select>
+                <select name="languages[]"><option value="80">Japanese</option></select>
+                </form>""",
             )
         if path == "/torrents":
             return httpx.Response(302, headers={"Location": "/torrents/73/edit"})
         if path == "/torrents/73/edit":
-            return httpx.Response(200, text='<form action="/torrents/73"><input name="_token" value="editor-token"></form>')
+            return httpx.Response(
+                200, text='<form action="/torrents/73"><input name="_token" value="editor-token"><select name="subtitles[]"><option value="45">English</option></select></form>'
+            )
         if path == "/torrents/73/screenshots":
             return httpx.Response(201, json={"success": True, "image": {"id": len(requests)}})
         if path == "/torrents/73":
@@ -322,7 +357,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     if json_receipt:
         replies["/torrents/73"] = httpx.Response(200, json={"success": True, "torrent_url": "https://animez.to/torrents/73"})
         replies["/upload"] = httpx.Response(
-            200, text='<meta name="csrf-token" content="fictional"><form action="/torrents"><input name="torrent" type="file"></form>'
+            200, text='<meta name="csrf-token" content="fictional"><form action="/torrents"><input name="torrent" type="file"><input name="image_ids[]"></form>'
         )
     base = job / "BASE.torrent"
     original = base.read_bytes()
@@ -333,6 +368,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     assert [(request.method, request.url.path) for request in requests] == [
         ("GET", "/upload"),
         ("POST", "/torrents"),
+        ("GET", "/torrents/73/edit"),
         *[("POST", "/torrents/73/screenshots")] * 6,
         ("POST", "/torrents/73"),
         ("GET", "/torrents/73/download"),
@@ -345,14 +381,14 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
         b"announce": TEST_ANNOUNCE.encode(),
         b"info": {key: value for key, value in INFO.items() if key != b"source"},
     }
-    assert all(request.headers["X-CSRF-Token"] == "fictional" and b'name="screenshot"' in request.content for request in requests[2:8])
+    assert all(request.headers["X-CSRF-Token"] == "editor-token" and b'name="screenshot"' in request.content for request in requests[3:9])
     publish = parse_qs(requests[-2].content.decode())
     assert publish["languages[]"] == ["80", "45"]
     assert publish["subtitles[]"] == ["45", "50"]
     assert publish["_method"] == ["PATCH"]
     assert publish["is_draft"] == ["0"]
     assert publish["collection_type"] == ["single"]
-    assert "file_ids[]" not in publish
+    assert "file_ids[]" not in publish and "image_ids[]" not in publish
     assert requests[-1].headers["Cookie"] == "animez_test_session=mock-member"
     assert result.torrent_id == 73
     assert result.torrent == job / "[ANIMEZ].torrent"
@@ -370,14 +406,14 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
         ("/upload", httpx.Response(302, headers={"Location": "/login"}), None, 1, "upload form"),
         ("/torrents", httpx.ReadTimeout("sensitive request"), None, 2, "draft status is unknown"),
         ("/torrents", httpx.Response(302, headers={"Location": "https://elsewhere.invalid/torrents/73/edit"}), None, 2, "confirm a draft"),
-        ("/torrents/73/screenshots", httpx.Response(422, json={"success": False}), 73, 3, "attachment"),
-        ("/torrents/73/screenshots", httpx.Response(200, json={"success": True, "image": {"id": 12}}), 73, 4, "distinct"),
-        ("/torrents/73", httpx.ReadTimeout("sensitive request"), 73, 9, "publish status is unknown"),
-        ("/torrents/73", httpx.Response(302, headers={"Location": "/torrents/73/edit"}), 73, 9, "confirm publication"),
-        ("/torrents/73", httpx.Response(200, json={"success": True, "url": "/torrents/74"}), 73, 9, "confirm publication"),
-        ("/torrents/73", httpx.Response(200, json={"success": False, "url": "/torrents/73"}), 73, 9, "confirm publication"),
-        ("/torrents/73/download", httpx.Response(302, headers={"Location": "https://elsewhere.invalid/73.torrent"}), 73, 10, "did not return"),
-        ("/torrents/73/download", httpx.Response(200, content=b"<html>login</html>"), 73, 10, "saved and verified"),
+        ("/torrents/73/screenshots", httpx.Response(422, json={"success": False}), 73, 4, "attachment"),
+        ("/torrents/73/screenshots", httpx.Response(200, json={"success": True, "image": {"id": 12}}), 73, 5, "distinct"),
+        ("/torrents/73", httpx.ReadTimeout("sensitive request"), 73, 10, "publish status is unknown"),
+        ("/torrents/73", httpx.Response(302, headers={"Location": "/torrents/73/edit"}), 73, 10, "confirm publication"),
+        ("/torrents/73", httpx.Response(200, json={"success": True, "url": "/torrents/74"}), 73, 10, "confirm publication"),
+        ("/torrents/73", httpx.Response(200, json={"success": False, "url": "/torrents/73"}), 73, 10, "confirm publication"),
+        ("/torrents/73/download", httpx.Response(302, headers={"Location": "https://elsewhere.invalid/73.torrent"}), 73, 11, "did not return"),
+        ("/torrents/73/download", httpx.Response(200, content=b"<html>login</html>"), 73, 11, "saved and verified"),
     ],
 )
 async def test_animez_stops_on_unverified_response(
@@ -432,8 +468,9 @@ async def test_animez_checks_announce_before_network(job: Path, animez_transport
             await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=announce)
     assert not requests
 
+
 @pytest.fixture
-def native_job(job: Path) -> Meta:
+def native_job(job: Path, monkeypatch: pytest.MonkeyPatch) -> Meta:
     state = job.parent.parent
     meta = Meta(json.loads((job / "meta.json").read_text()))
     meta.base_dir = str(state)
@@ -443,6 +480,8 @@ def native_job(job: Path) -> Meta:
     meta.name = "Example E00"
     meta.type = "WEBDL"
     meta.subtitle_languages = ["English"]
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", lambda *_args, **_kwargs: True)
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nFormat : AVC\nBit depth : 8 bits\nAudio\nFormat : AAC\n")
     (job / "meta.json").unlink()
     return meta
 
@@ -469,8 +508,8 @@ def native_tracker(animez_transport: Any, monkeypatch: pytest.MonkeyPatch) -> An
         cookies.set("fictional_member", "fixture", domain="animez.to")
         return cookies.jar
 
-    async def no_anidb_lookup(_meta: Meta, _record: Any) -> str:
-        return ""
+    async def no_anidb_lookup(_meta: Meta, record: Any) -> tuple[int, str]:
+        return record.anidb_id, ""
 
     monkeypatch.setattr(tracker.cookie_validator, "load_session_cookies", load_cookies)
     monkeypatch.setattr(tracker, "_session", lambda cookies: httpx.AsyncClient(cookies=cookies, transport=transport))
@@ -485,22 +524,43 @@ async def test_native_animez_dispatcher(
 ):
     _, requests, replies, downloaded = animez_transport
     replies["/search"] = httpx.Response(200, json=native_catalog)
-    replies["/upload"] = httpx.Response(200, text="""
+    replies["/upload"] = httpx.Response(
+        200,
+        text="""
         <form action="/torrents">
           <input name="_token" value="fictional"><input name="torrent" type="file">
+          <select name="format"><option value="TV">TV</option></select>
+          <select name="resolution"><option value="1080p">1080p</option></select>
           <select name="collection_type"><option value="10">Single</option></select>
           <select name="rip_type"><option value="20">WEB-DL</option></select>
           <select name="languages[]"><option value="101">Japanese</option></select>
-        </form>""")
-    replies["/torrents/73/edit"] = httpx.Response(200, text="""
+        </form>""",
+    )
+    replies["/torrents/73/edit"] = httpx.Response(
+        200,
+        text="""
         <form action="/torrents/73">
           <input name="_token" value="editor-token">
           <select name="rip_type"><option value="21">WEB-DL</option></select>
           <select name="subtitle_languages[]"><option value="46">English</option></select>
-        </form>""")
+        </form>""",
+    )
     assert await native_tracker.validate_credentials(native_job)
     assert native_tracker.get_additional_checks(native_job)
-    assert await native_tracker.search_existing(native_job) == [{"id": 100, "name": "Example - 3", "size": 512, "link": "https://animez.to/torrents/100"}]
+    matches = await native_tracker.search_existing(native_job)
+    assert len(matches) == 1
+    assert matches[0] == {
+        "id": 100,
+        "name": "Example - 3",
+        "size": 512,
+        "link": "https://animez.to/torrents/100",
+        "anime_id": 42,
+        "episode_start": 3,
+        "episode_end": 3,
+        "res": None,
+        "collection": None,
+        "group": None,
+    }
     assert requests[-1].url.params.get("type") == "anime"
     preview = await native_tracker.get_payload_preview(native_job)
     assert preview.name == "Example - 00 (2026) [Group]"
@@ -555,36 +615,63 @@ async def test_native_animez_rejects_wrong_catalog_id(native_job: Meta, native_t
 
 
 @pytest.mark.asyncio
-async def test_native_animez_asks_for_ambiguous_catalog_match(
-    native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
-):
+async def test_native_animez_asks_for_ambiguous_catalog_match(native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any):
     _, requests, replies, _ = animez_transport
     native_catalog["animes"].append({**native_catalog["animes"][0], "id": 43, "title": "Alternate entry"})
     replies["/search"] = httpx.Response(200, json=native_catalog)
-    native_job.answers = {"animez.entry": "43"}
+    native_job.answers["animez.entry"] = "43"
     assert await native_tracker.upload(native_job)
     draft = next(req for req in requests if req.url.path == "/torrents")
     assert b'name="anime_id"\r\n\r\n43' in draft.content
 
+
 @pytest.mark.parametrize(
     ("title", "year", "metadata", "options", "expected"),
     [
-        ("Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen", 2026, {"episode": "E09", "tag": "-SubsPlease"}, {},
-         "Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen - 09 (2026) [SubsPlease]"),
-        ("Vigilante: Boku no Hero Academia Illegals (2026)", 2026, {"episode": "E01", "tag": "-SubsPlease"}, {},
-         "Vigilante: Boku no Hero Academia Illegals (2026) - 01 [SubsPlease]"),
-        ("Meitantei Conan", 1996, {"episode": "E1148-E1186", "tv_pack": True, "season": 33, "tag": "-SubsPlease"}, {},
-         "Meitantei Conan (Season 33) - 1148-1186 (1996) [SubsPlease]"),
-        ("Sousou no Frieren (2026)", 2026, {"episode": "E01-E05", "tv_pack": True, "season": 2, "tag": "--ZR-", "audio_languages": ["Japanese", "English"]}, {},
-         "Sousou no Frieren (2026) - 01-05 [-ZR-] [Dual Audio]"),
-        ("Crayon Shin-chan", 1992, {"episode": "E01-E57", "tv_pack": True, "season": 1, "tag": "-BuriBuri", "bit_depth": 10}, {"specials": True},
-         "Crayon Shin-chan - 01-57 + Specials (1992) [BuriBuri] [10-bit]"),
-        ("Cowboy Bebop", 1998, {"episode": "E01-E26", "tv_pack": True, "season": 1, "tag": "--ZR-", "type": "REMUX", "audio_languages": ["Japanese", "English"]},
-         {"complete": True, "extras": True}, "Cowboy Bebop + Extras (1998) [-ZR-] [Dual Audio]"),
+        ("Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen", 2026, {"episode": "E09", "tag": "-SubsPlease"}, {}, "Jujutsu Kaisen: Shimetsu Kaiyuu Zenpen - 09 (2026) [SubsPlease]"),
+        (
+            "Vigilante: Boku no Hero Academia Illegals (2026)",
+            2026,
+            {"episode": "E01", "tag": "-SubsPlease"},
+            {},
+            "Vigilante: Boku no Hero Academia Illegals (2026) - 01 [SubsPlease]",
+        ),
+        (
+            "Meitantei Conan",
+            1996,
+            {"episode": "E1148-E1186", "tv_pack": True, "season": 33, "tag": "-SubsPlease"},
+            {},
+            "Meitantei Conan (Season 33) - 1148-1186 (1996) [SubsPlease]",
+        ),
+        (
+            "Sousou no Frieren (2026)",
+            2026,
+            {"episode": "E01-E05", "tv_pack": True, "season": 2, "tag": "--ZR-", "audio_languages": ["Japanese", "English"]},
+            {},
+            "Sousou no Frieren (2026) - 01-05 [-ZR-] [Dual Audio]",
+        ),
+        (
+            "Crayon Shin-chan",
+            1992,
+            {"episode": "E01-E57", "tv_pack": True, "season": 1, "tag": "-BuriBuri", "bit_depth": 10},
+            {"specials": True},
+            "Crayon Shin-chan - 01-57 + Specials (1992) [BuriBuri] [10-bit]",
+        ),
+        (
+            "Cowboy Bebop",
+            1998,
+            {"episode": "E01-E26", "tv_pack": True, "season": 1, "tag": "--ZR-", "type": "REMUX", "audio_languages": ["Japanese", "English"]},
+            {"complete": True, "extras": True},
+            "Cowboy Bebop + Extras (1998) [-ZR-] [Dual Audio]",
+        ),
     ],
 )
 def test_member_guide_titles(job: Path, title: str, year: int, metadata: dict[str, Any], options: dict[str, Any], expected: str):
     update(job, original_language="ja", subtitle_languages=["English"], **metadata)
+    if metadata.get("tv_pack"):
+        start, end = metadata["episode"].replace("E", "").split("-")
+        additional = ["SP01.mkv"] if options.get("specials") else ["NCOP.mkv"] if options.get("extras") else []
+        pack(job, int(start), int(end), *additional)
     assert prepare(job, **{**RECORD, "title": title, "year": year, **options})["name"] == expected
 
 
@@ -604,7 +691,8 @@ async def test_animez_confirms_exact_main_title_when_catalog_only_has_romaji(
     assert deferred_name is not None and deferred_name.kind == "deferred" and "AniDB" in deferred_name.note
     assert not await native_tracker.upload(native_job)
     assert all(request.method == "GET" for request in requests)
-    native_job.answers = {"animez.title": "Verified Main Title (2026)"}
+    native_job.unattended = False
+    native_job.answers["animez.title"] = "Verified Main Title (2026)"
     preview = await native_tracker.get_payload_preview(native_job)
     assert preview.name == "Verified Main Title (2026) - 00 [Group]"
     assert preview.find("provisional_name") is None
@@ -615,7 +703,7 @@ async def test_animez_confirms_exact_main_title_when_catalog_only_has_romaji(
     assert f'name="name"\r\n\r\n{preview.name}'.encode() in draft.content
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["name"] == [preview.name]
-    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json", "animez-workflow.json"}
 
 
 @pytest.mark.asyncio
@@ -651,7 +739,7 @@ async def test_animez_webui_confirmation_asks_anidb_title_and_matches_submission
     monkeypatch.setattr("src.uphelper.cli_ui.read_input", lambda: "yes")
 
     helper = UploadHelper({"DEFAULT": {"sfx_on_prompt": False}, "TRACKERS": {"ANIMEZ": {"announce_url": TEST_ANNOUNCE}}})
-    helper.tracker_class_map = {"ANIMEZ": lambda config: native_tracker}
+    helper.tracker_class_map = {"ANIMEZ": lambda **_kwargs: native_tracker}
 
     assert await helper.get_confirmation(native_job) is True
     assert asked == [("Confirm the exact AniDB main title for AnimeZ", "Example")]
@@ -676,7 +764,7 @@ async def test_animez_webui_confirmation_asks_anidb_title_and_matches_submission
     assert f'name="name"\r\n\r\n{expected}'.encode() in draft.content
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["name"] == [expected]
-    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json", "animez-workflow.json"}
 
 
 @pytest.mark.asyncio
@@ -696,14 +784,14 @@ async def test_animez_webui_confirmation_shows_provisional_title_when_prompt_dec
     monkeypatch.setenv(webui_events.GUI_EVENT_NONCE_ENV, "animez-declined-test")
     monkeypatch.setattr(webui_events, "_current_item", None)
 
-    def decline(_prompt: str, default: Any = None) -> str:
+    def decline(_prompt: str, **_kwargs: Any) -> str:
         raise EOFError
 
     monkeypatch.setattr("src.manual_input.cli_ui.ask_string", decline)
     monkeypatch.setattr("src.uphelper.cli_ui.read_input", lambda: "no")
 
     helper = UploadHelper({"DEFAULT": {"sfx_on_prompt": False}, "TRACKERS": {"ANIMEZ": {"announce_url": TEST_ANNOUNCE}}})
-    helper.tracker_class_map = {"ANIMEZ": lambda config: native_tracker}
+    helper.tracker_class_map = {"ANIMEZ": lambda **_kwargs: native_tracker}
 
     assert await helper.get_confirmation(native_job) is False
     prefix = webui_events.event_prefix("animez-declined-test")
@@ -716,9 +804,7 @@ async def test_animez_webui_confirmation_shows_provisional_title_when_prompt_dec
 
 
 @pytest.mark.asyncio
-async def test_animez_provisional_preview_fallbacks(
-    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
-):
+async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any):
     _, requests, replies, _ = animez_transport
     native_job.year = 2026
     native_job.bit_depth = None  # type: ignore[assignment]
@@ -777,9 +863,7 @@ async def test_animez_provisional_preview_fallbacks(
 
 
 @pytest.mark.asyncio
-async def test_animez_complete_pack_title_and_form_agree(
-    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
-):
+async def test_animez_complete_pack_title_and_form_agree(job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any):
     _, requests, replies, _ = animez_transport
     native_job.tv_pack = True
     native_job.episode = "E01-E02"
@@ -837,11 +921,7 @@ async def test_animez_pack_uses_episode_screenshots_when_main_has_fewer_than_six
     ignored = add_group("comparison", [(30, 4, 0), (31, 4, 0)])
 
     assert await native_tracker.upload(native_job)
-    uploaded_names = [
-        req.content.split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
-        for req in requests
-        if req.url.path == "/torrents/73/screenshots"
-    ]
+    uploaded_names = [req.content.split(b'filename="', 1)[1].split(b'"', 1)[0].decode() for req in requests if req.url.path == "/torrents/73/screenshots"]
     assert len(uploaded_names) == 6
     assert uploaded_names[:4] == [path.name for path in main_files]
     assert uploaded_names[4:] == [file1[0].name, file2[0].name]
@@ -885,8 +965,11 @@ async def test_animez_non_pack_tops_up_screenshots_and_validates_before_field_pr
     native_job.video = str(video_file)
     captured_counts: list[int] = []
 
-    async def fake_capture(video: Path, meta: Meta, count: int) -> None:
-        assert video == video_file
+    async def fake_capture(path: str, filename: str, folder_id: str, base_dir: str, meta: Meta, count: int, force: bool, frames: str, cleanup: bool, group: str) -> None:
+        assert Path(path) == video_file
+        assert (filename, folder_id, base_dir) == (video_file.name, job.name, str(state))
+        assert meta is not native_job and meta.trackers == ["ANIMEZ"] and not meta.retake
+        assert (force, frames, cleanup, group) == (True, "", False, "main")
         captured_counts.append(count)
         extra = []
         for i in range(count):
@@ -895,7 +978,7 @@ async def test_animez_non_pack_tops_up_screenshots_and_validates_before_field_pr
             extra.append(path)
         screenshot_manifest.register(state, job.name, extra, "main")
 
-    monkeypatch.setattr(native_tracker, "_capture_screenshots", fake_capture)
+    monkeypatch.setattr("src.takescreens.screenshots", fake_capture)
     replies["/torrents/73/edit"] = httpx.Response(
         200,
         text="""
@@ -953,9 +1036,9 @@ async def test_animez_auto_resolves_anidb_main_title_without_prompting(
 
     external_transport = httpx.MockTransport(external_handler)
 
-    async def lookup(meta: Meta, record: Any) -> str:
+    async def lookup(meta: Meta, record: Any) -> tuple[int, str]:
         async with httpx.AsyncClient(transport=external_transport) as client:
-            return await resolve_anidb_main_title(
+            return await resolve_anidb_identity(
                 mal_id=meta.mal_id,
                 anidb_id=record.anidb_id,
                 base_dir=meta.base_dir or "",
@@ -971,6 +1054,7 @@ async def test_animez_auto_resolves_anidb_main_title_without_prompting(
 
     preview = await native_tracker.get_payload_preview(native_job)
     assert preview.name == "Exact AniDB Main Title (2026) - 00 [Group]"
+    assert native_job.animez_review["selection"]["anidb_id"] == 15403
     assert preview.find("provisional_name") is None
     assert await native_tracker.upload(native_job)
 
@@ -980,7 +1064,7 @@ async def test_animez_auto_resolves_anidb_main_title_without_prompting(
     assert f'name="name"\r\n\r\n{preview.name}'.encode() in draft.content
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     assert parse_qs(publish.content.decode())["name"] == [preview.name]
-    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json"}
+    assert {path.name for path in job.glob("*.json")} == {"screenshot_manifest.json", "animez-workflow.json"}
 
     # Re-reading after clearing memory cache uses the on-disk 24h+ cache without re-fetching AniDB.
     clear_anidb_title_cache()
@@ -1004,3 +1088,494 @@ async def test_anidb_resolver_rejects_ambiguous_arm_and_unsafe_xml(tmp_path: Pat
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(ambiguous_handler)) as client:
         assert await resolve_anidb_main_title(mal_id=999999, base_dir=tmp_path, client=client) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["", " 1080p"])
+async def test_animez_real_dupe_checks_and_recheck(native_job, native_tracker, native_catalog, animez_transport, monkeypatch, suffix):
+    native_job.trackers = ["ANIMEZ"]
+    native_job.season, native_job.episode = "S01", "E03"
+    native_job.name = "Example S01E03 1080p WEB-DL H.264-Group"
+    native_job.unattended = True
+    native_job.dupe = True  # A force flag does not establish ownership.
+    native_catalog["torrents"] = [{"id": 101, "anime_id": 42, "name": f"Example - 03 (2026) [Group]{suffix}"}]
+    _, _, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    monkeypatch.setitem(trackerstatus.tracker_class_map, "ANIMEZ", Mock(return_value=native_tracker, supported_categories=("TV", "MOVIE")))
+    config = {"DEFAULT": {}, **native_tracker.config}
+    assert await trackerstatus.TrackerStatusManager(config).process_all_trackers(native_job) == 0
+    assert native_job.tracker_status["ANIMEZ"]["dupe"]
+    known = native_job.initial_dupes["ANIMEZ"]
+    assert known[0]["episode_start"] == 3 and known[0]["group"] == "Group"
+    assert await DupeChecker(config).filter_dupes(known, native_job, "ANIMEZ")
+    assert await recheck_dupes_after_wait(native_job, config, "ANIMEZ", native_tracker, "scheduled")
+    native_catalog["torrents"][0]["id"] = 102
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    assert not await recheck_dupes_after_wait(native_job, config, "ANIMEZ", native_tracker, "scheduled")
+    native_catalog["torrents"][0].update(id=103, name="Example", episode_start=1, episode_end=12, collection_type="Batch", resolution="1080p")
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    assert not await recheck_dupes_after_wait(native_job, config, "ANIMEZ", native_tracker, "bandwidth")
+
+
+@pytest.mark.asyncio
+async def test_merge_animez_searches_by_id(native_job, native_tracker, native_catalog, monkeypatch):
+    native_catalog["animes"][0]["title_romaji"] = "Preferred"
+    other = {"id": 100, "anime_id": 42, "name": "Example - 03", "resolution": {"name": "1080p"}, "release_group": {"name": "Group"}}
+    search = AsyncMock(side_effect=[native_catalog, {"animes": [], "torrents": [other, {**other, "id": 101, "collection_type": "Single"}]}])
+    monkeypatch.setattr(AnimeZ, "search", search)
+    results = await native_tracker.search_existing(native_job)
+    assert [row["id"] for row in results] == [100, 101]
+    assert (results[0]["size"], results[0]["res"], results[0]["group"]) == (512, "1080p", "Group")
+    assert results[1]["collection"] == "Single"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"id": 17}, {"external_ids": {"mal": 123, "anidb": 92}}, {"title_anidb": "Renamed"}, {"episode_count": 24}])
+async def test_exact_catalog_selection_and_changed_single_record(native_job, native_tracker, native_catalog, animez_transport, change):
+    _, requests, replies, _ = animez_transport
+    selected = {**native_catalog["animes"][0], "id": 2}
+    native_catalog["animes"] = [selected, {**selected, "id": 90}]
+    native_job.answers["animez.entry"] = "2"
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert str(preview.find("anime_id").value) == "2"
+    native_catalog["animes"] = [{**selected, **change}]
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    assert not await native_tracker.upload(native_job.copy())
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_exact_catalog_id_in_draft_and_title_scope(native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    selected = {**native_catalog["animes"][0], "id": 2}
+    native_catalog["animes"] = [selected, {**selected, "id": 90}]
+    native_job.answers["animez.entry"] = "2"
+    native_job.manual_answers.update({"animez.title": "Old title", "animez.title.123.90.0": "Other record"})
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name.startswith("Example - ")
+    assert await native_tracker.upload(native_job.copy())
+    assert b'name="anime_id"\r\n\r\n2' in next(r for r in requests if r.url.path == "/torrents").content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["id", "coverage", "title"])
+async def test_preview_cannot_silently_switch_single_record(native_job, native_tracker, native_catalog, animez_transport, changed):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    await native_tracker.get_payload_preview(native_job)
+    if changed == "id":
+        native_catalog["animes"][0]["id"] = 17
+        replies["/search"] = httpx.Response(200, json=native_catalog)
+    elif changed == "coverage":
+        native_job.episode = "E04"
+    else:
+        native_job.answers["animez.title"] = "Changed"
+    assert not await native_tracker.upload(native_job)
+    assert "confirm" in native_job.tracker_status["ANIMEZ"]["status_message"]
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [True, False])
+async def test_capture_counts_only_valid_distinct_pixels(job, native_job, native_tracker, monkeypatch, missing):
+    state = job.parent.parent
+    directory = job / "screenshots"
+    native_job.image_list = [{"img_url": "https://invalid.test/image"}] * 12
+    native_job.tv_pack = True
+    native_job.episode = "E01-E02"
+    pack(job, 1, 2)
+    video = state / "video.mkv"
+    video.write_bytes(b"video")
+    native_job.video = str(video)
+    if missing:
+        directory.rename(job / "unused")
+    else:
+        paths = screenshot_manifest.files(state, job.name, "main")
+        paths[1].write_bytes(paths[0].read_bytes())
+        paths[2].write_bytes(b"invalid")
+        image = directory / "episode.png"
+        Image.new("RGB", (32, 16), (42, 2, 3)).save(image)
+        screenshot_manifest.register(state, job.name, [image], "FILE_1")
+    capture = AsyncMock()
+    monkeypatch.setattr("src.takescreens.screenshots", capture)
+    with pytest.raises(ValueError, match="six distinct"):
+        await native_tracker._review(job, native_job, {**UPLOAD_SELECTION, "episodes": "01-02"})
+    assert directory.is_dir()
+    assert capture.await_args.args[5] == (6 if missing else 1)
+
+
+@pytest.mark.asyncio
+async def test_animez_refuses_misrepresented_complete_pack(job, native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    pack(job, 1, 2)
+    native_job.tv_pack, native_job.episode = True, "E01-E12"
+    native_catalog["animes"][0].update(status="finished", episode_count=12)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert "2 regular videos" in preview.find("name").note
+    assert not await native_tracker.upload(native_job)
+    assert all(request.method == "GET" for request in requests)
+    native_job.episode = "E02-E03"
+    assert not await native_tracker.upload(native_job)
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_manual_checks_visible_and_block_unattended(job, native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    native_job.unattended = True
+    native_job.tv_pack, native_job.episode = True, "E01-E02"
+    native_job.answers["animez.specials"] = "yes"
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    pack(job, 1, 2, "SP01.mp4")
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nFormat : AVC\nBit depth : 8 bits\nAudio\nFormat : TrueHD\n")
+    preview = await native_tracker.get_payload_preview(native_job)
+    checks = str(preview.find("manual_checks").value)
+    assert all(word in checks for word in ("AC-3", "specials", "mixed containers"))
+    assert not await native_tracker.upload(native_job)
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.parametrize("value", [None, [], ["English"]])
+def test_animez_subtitle_copy(native_job, value):
+    native_job.subtitle_languages = value
+    assert native_job.copy().subtitle_languages == value
+
+
+@pytest.mark.asyncio
+async def test_editor_aliases_overrides_and_attachment_ids(native_job, native_tracker, native_catalog, animez_transport):
+    _, requests, replies, _ = animez_transport
+    native_job.answers.update({"animez.resolution": "7", "animez.languages": "8"})
+    native_job.manual_answers["animez.subtitles"] = ["12", "13"]
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    replies["/upload"] = httpx.Response(
+        200,
+        text="""<form action="/torrents"><input type="file" name="torrent"><input name="_token" value="token">
+        <select name="format"><option value="t">TV</option></select><select name="languages[]"></select></form>""",
+    )
+    replies["/torrents/73/edit"] = httpx.Response(
+        200,
+        text="""<form action="/torrents/73"><input name="_token" value="edit">
+      <select name="resolution"><option value="6">1080p</option><option value="7">720p</option></select>
+      <select name="rip_type"><option value="4">WEB-DL</option></select>
+      <select name="collection_type"><option value="3">Single</option></select>
+      <select name="audio_language_ids[]"><option value="8">English</option><option value="9">Japanese</option></select>
+      <select name="subtitle_language_ids[]"></select><input name="screenshot_ids[]"></form>""",
+    )
+    assert await native_tracker.upload(native_job)
+    fields = parse_qs(requests[-2].content.decode())
+    assert fields["resolution"] == ["7"] and fields["audio_language_ids[]"] == ["8"]
+    assert fields["subtitle_language_ids[]"] == ["12", "13"]
+    assert fields["screenshot_ids[]"] == native_job.tracker_status["ANIMEZ"]["screenshot_ids"]
+    assert len(set(fields["screenshot_ids[]"])) == 6
+    assert "languages[]" not in fields
+
+
+@pytest.mark.asyncio
+async def test_animez_language_variants_and_deferred_audio(native_job):
+    from src.trackers.AVISTAZ.animez import AnimeZUploadForm, _language_ids, _select_wire
+
+    native_job.unattended = True
+    native_job.audio_languages = ["Portuguese"]
+    form = AnimeZUploadForm("token", {"audio_language_ids": {"7": "Portuguese (Brazil)", "8": "Portuguese (Portugal)"}})
+    with pytest.raises(AnimeZUploadError, match="confirmed"):
+        await _language_ids(native_job, form, subtitle=False)
+    native_job.answers["animez.languages"] = "50"
+    with pytest.raises(AnimeZUploadError, match="valid"):
+        await _language_ids(native_job, form, subtitle=False)
+    native_job.answers["animez.languages"] = "7"
+    assert await _language_ids(native_job, form, subtitle=False) == ((7,), False)
+    native_job.answers.clear()
+    native_job.manual_answers.clear()
+    assert await _language_ids(native_job, AnimeZUploadForm("token", {}), subtitle=False, defer_if_missing_options=True) == ((), True)
+    with pytest.raises(AnimeZUploadError, match="resolution"):
+        await _select_wire(native_job, "animez.resolution", "resolution", "1080p", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "editor",
+    [
+        "<form action='/login'></form>",
+        "<form action='/torrents/74'><input name='_token' value='test'></form>",
+        "<form action='/torrents/73'><select name='resolution'></select></form>",
+        "<form action='/torrents/73'><input name='_token' value='test'></form>",
+    ],
+)
+async def test_reject_unauthenticated_or_changed_editor(native_job, native_tracker, native_catalog, animez_transport, editor):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    replies["/torrents/73/edit"] = httpx.Response(200, text=editor)
+    assert not await native_tracker.upload(native_job)
+    assert requests[-1].url.path.endswith("/edit")
+    assert native_job.tracker_status["ANIMEZ"]["workflow_state"] == "draft_created"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/upload", None),
+        ("/torrents", "draft_uncertain"),
+        ("/torrents/73/screenshots", "draft_created"),
+        ("/torrents/73", "publish_uncertain"),
+        ("/torrents/73/download", "published_pending_download"),
+        ("", "finalized_verified"),
+    ],
+)
+async def test_animez_workflow_and_webui_retry(job, native_job, native_tracker, native_catalog, animez_transport, route, expected):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    if route:
+        replies[route] = httpx.ReadTimeout("fixture")
+    assert await native_tracker.upload(native_job) is (not route)
+    status = native_job.tracker_status["ANIMEZ"]
+    assert status.get("workflow_state") == expected
+    marker = job / "animez-workflow.json"
+    if expected:
+        assert json.loads(marker.read_text())["workflow_state"] == expected
+    else:
+        assert not marker.exists()
+    process = {}
+    tracker_retry.record_gui_event(process, {"kind": "tracker", "tracker": "ANIMEZ", "status": "failed", **status})
+    tracker_retry.record_gui_event(process, {"kind": "tracker", "tracker": "ANIMEZ", "status": "failed"})
+    assert tracker_retry.failed_trackers(process, 1) == ({"ANIMEZ"} if expected is None else set())
+    if expected == "draft_uncertain":
+        assert not await native_tracker.upload(native_job)
+        assert sum(request.url.path == "/torrents" for request in requests) == 1
+        assert not status.get("torrent_id")
+
+
+@pytest.mark.parametrize(("key", "value"), [(b"entropy", None), (b"entropy", b""), (b"entropy", b" "), (b"entropy", 0), (b"entropy", []), (b"source", b"bogus")])
+def test_offline_verify_requires_valid_site_metadata(tmp_path, key, value):
+    final = dict(FINAL)
+    if value is None:
+        final.pop(key)
+    else:
+        final[key] = value
+    with pytest.raises(ValueError):
+        verify(write(tmp_path / "base", INFO), write(tmp_path / "final", final))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["https://animez.to/", "https://tracker.animez.to/announce", "https://animez.to/other/announce"])
+async def test_download_requires_personal_matching_announce(job, animez_transport, url):
+    transport, _, replies, _ = animez_transport
+    replies["/torrents/73/download"] = httpx.Response(200, content=write(job / "download", FINAL, announce=url.encode()).read_bytes())
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(AnimeZUploadError, match="saved and verified"):
+            await AnimeZ(client).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
+
+
+@pytest.mark.asyncio
+async def test_credentials_failure_survives_tracker_status(native_job, native_tracker, monkeypatch):
+    import upload
+
+    config = {"DEFAULT": {}, **native_tracker.config}
+    monkeypatch.setattr(upload, "config", config)
+    monkeypatch.setitem(trackerstatus.tracker_class_map, "ANIMEZ", Mock(return_value=native_tracker, supported_categories=("TV", "MOVIE")))
+    monkeypatch.setattr(native_tracker, "validate_credentials", AsyncMock(return_value=False))
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(native_tracker, "search_existing", search)
+    native_job.trackers = ["ANIMEZ"]
+    native_job.unattended = True
+    await upload.validate_tracker_logins(native_job, native_job.trackers)
+    assert not await trackerstatus.TrackerStatusManager(config).process_all_trackers(native_job)
+    assert native_job.tracker_status["ANIMEZ"]["skip_reason"] == "credentials"
+    search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_credential_canaries_never_reach_logs_or_archives(tmp_path, monkeypatch, caplog):
+    import data.config as settings
+
+    canary = "CANARY_dotted.perso-nal"
+    job_dir = tmp_path / "release"
+    job_dir.mkdir()
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\nbad-line-" + canary + "\n")
+    log = job_dir / "upload_1.log"
+    monkeypatch.setattr(settings, "config", {"DEFAULT": {"write_log": True}})
+    monkeypatch.setattr("src.cookie_auth.find_cookie_file", lambda *_args: str(cookies))
+    monkeypatch.setattr(qbittorrent, "_cached_tracker_url_patterns", {"animez": ["animez.to"]})
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    token = current_release_log_path.set(str(log))
+    try:
+        assert await CookieValidator({}).load_session_cookies(Meta(), "ANIMEZ") is None
+        for path in [f"announce/{canary}/extra?test={canary}", f"{canary}/announce", f"prefix/{canary}/announce.php?key={canary}"]:
+            url = "https://tracker.animez.to/" + path
+            await qbittorrent.match_tracker_url([url], Meta())
+            assert canary not in Redaction.redact_private_info({"url": url})["url"]
+            logger.info("Tracker %s", url)
+    finally:
+        current_release_log_path.reset(token)
+    for output in (caplog.text, log.read_text(encoding="utf-8")):
+        assert canary not in output and "Netscape" in output and "tracker.animez.to" in output
+    log.write_text(canary)
+    (job_dir / "release.txt").write_text("public")
+    archive = tmp_path / "manual.tar"
+    _write_archive(str(archive), job_dir, set())
+    with tarfile.open(archive) as handle:
+        assert not any(name.endswith(".log") for name in handle.getnames())
+    _stage_share(tmp_path / "share", job_dir, set(), str(archive))
+    assert not (tmp_path / "share" / log.name).exists()
+    for key in ("cookie", "rsskey", "cookies", "rss_key"):
+        assert _redact_config_value(["TRACKERS", "ANIMEZ", key], canary, "") == "<REDACTED>"
+
+
+@pytest.mark.asyncio
+async def test_review_reuses_unchanged_hashes_and_rechecks_changed_images(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    from src.trackers import animez
+
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    thread = threading.get_ident()
+    validator = animez._validate_screen
+    hashes = []
+
+    def validate(path, *args):
+        assert threading.get_ident() != thread
+        hashes.append(path)
+        return validator(path, *args)
+
+    monkeypatch.setattr(animez, "_validate_screen", validate)
+    await native_tracker.get_payload_preview(native_job)
+    assert len(hashes) == 6
+    selected = await native_tracker._review(job, native_job.copy(), native_job.animez_review["selection"])
+    assert selected["name"] == native_job.animez_review["name"]
+    assert len(hashes) == 6
+    hashes[1].write_bytes(hashes[0].read_bytes())
+    assert not await native_tracker.upload(native_job.copy())
+    assert len(hashes) > 6 and all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_eligibility_decline_stops_before_draft(native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    confirm = Mock(return_value=False)
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", confirm)
+    assert not await native_tracker.upload(native_job)
+    assert "exclusivity" in confirm.call_args.args[0]
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_cli_literal_tags_and_review_warnings(native_job, native_tracker, native_catalog, animez_transport, monkeypatch, capsys):
+    _, _, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.tag = "-group"
+    native_job.name = "Example [group]"
+    native_job.trackers = ["ANIMEZ"]
+    native_job.path = str(native_job.path)
+    helper = UploadHelper({"DEFAULT": {}, **native_tracker.config})
+    helper.tracker_class_map = {"ANIMEZ": lambda **_kwargs: native_tracker}
+    monkeypatch.setattr(helper, "prompt_yes_no", AsyncMock(return_value=True))
+    assert await helper.get_confirmation(native_job)
+    output = capsys.readouterr().out
+    assert "Example - 00 (2026) [group]" in output
+    assert "exclusivity" in output
+
+
+@pytest.mark.asyncio
+async def test_unrecoverable_preview_is_not_retried(native_job, monkeypatch):
+    broken = SimpleNamespace(get_payload_preview=AsyncMock(side_effect=ValueError("bad catalog")), get_name=AsyncMock(return_value="Name"))
+    native_job.trackers = ["ANIMEZ"]
+    helper = UploadHelper({"DEFAULT": {}, "TRACKERS": {"ANIMEZ": {}}})
+    helper.tracker_class_map = {"ANIMEZ": lambda **_kwargs: broken}
+    monkeypatch.setattr(webui_events, "enabled", lambda: True)
+    monkeypatch.setattr(helper, "_ask_confirmation", AsyncMock(return_value=(False, {})))
+    monkeypatch.setattr(helper, "prompt_yes_no", AsyncMock(return_value=False))
+    assert not await helper.get_confirmation(native_job)
+    broken.get_payload_preview.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_keeps_verified_publication_on_client_failure(native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    from src import trackerhandle
+
+    _, _, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.trackers = ["ANIMEZ"]
+    native_job.tracker_status = {"ANIMEZ": {"upload": True}}
+    client = SimpleNamespace(add_to_client=AsyncMock(side_effect=OSError("offline")))
+    hosting = AsyncMock()
+    monkeypatch.setattr(trackerhandle, "check_tracker_image_hosts", hosting)
+    monkeypatch.setattr(trackerhandle, "provision_tracker_torrents", AsyncMock())
+    await trackerhandle.process_trackers(native_job, {"DEFAULT": {}, **native_tracker.config}, client, [], {"ANIMEZ": lambda **_kwargs: native_tracker}, ["ANIMEZ"], [])
+    hosting.assert_not_awaited()
+    client.add_to_client.assert_awaited_once()
+    status = native_job.tracker_status["ANIMEZ"]
+    assert status["upload_success"] and status["workflow_state"] == "finalized_verified"
+    assert status["client_status"] == "error" and status["seeding_status"] == "unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_manual_packaging_supports_tracker_without_edit_desc(native_job, native_tracker, monkeypatch, caplog):
+    from src import trackerhandle
+
+    native_job.trackers = ["ANIMEZ"]
+    native_job.manual = native_job.unattended = True
+    package = AsyncMock(return_value=False)
+    monkeypatch.setattr(trackerhandle.ManualPackageManager, "package", package)
+    monkeypatch.setattr(trackerhandle, "provision_tracker_torrents", AsyncMock())
+    await trackerhandle.process_trackers(native_job, {"DEFAULT": {}, **native_tracker.config}, None, [], {"ANIMEZ": AnimeZTracker}, ["ANIMEZ"], [])
+    package.assert_awaited_once()
+    assert "Error preparing manual upload files" not in caplog.text
+
+
+def test_workflow_event_prevents_retry_even_after_interruption():
+    state = {}
+    for status in ("failed", "pending", "failed"):
+        marker = {"workflow_state": "draft_attempted"} if status == "pending" else {}
+        tracker_retry.record_gui_event(state, {"kind": "tracker", "tracker": "ANIMEZ", "status": status, **marker})
+    assert tracker_retry.failed_trackers(state, 1) == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_local_attachment_captures_ignore_host_and_imported_images(monkeypatch, tmp_path, force):
+    job = tmp_path / "tmp" / "animez"
+    job.mkdir(parents=True)
+    (job / "MediaInfo.json").write_text(json.dumps({"media": {"track": [{}, {"Duration": 600, "Width": 32, "Height": 16}]}}), encoding="utf-8")
+    meta = Meta(category="TV", base_dir=str(tmp_path), uuid=job.name, trackers=["ANIMEZ"], screens=1, image_list=[{"img_url": "https://example.invalid/1"}])
+
+    async def capture(args):
+        index, _, _, output, *_ = args
+        Image.new("RGB", (32, 16), "blue").save(output)
+        return index, output
+
+    monkeypatch.setattr(takescreens, "cutoff", 1)
+    monkeypatch.setattr(takescreens, "get_image_host", AsyncMock(side_effect=AssertionError("Unexpected external image host")))
+    monkeypatch.setattr(takescreens, "determine_tonemapping", AsyncMock(return_value=False))
+    monkeypatch.setattr(takescreens, "capture_screenshot", capture)
+    paths = await takescreens.screenshots("source.mkv", "Example", job.name, str(tmp_path), meta, force_screenshots=force, cleanup_after_capture=False)
+    assert len(paths) == 1
+    assert [Path(paths[0])] == takescreens.manifest_files(tmp_path, job.name, "main")
+
+
+@pytest.mark.parametrize(("start", "end", "count"), [(2, 3, 2), (1, 2, 12)])
+def test_complete_cannot_cover_only_part_of_the_entry(job, start, end, count):
+    update(job, episode=f"E{start:02d}-E{end:02d}", tv_pack=True)
+    pack(job, start, end)
+    with pytest.raises(ValueError, match="entire catalog"):
+        prepare(job, complete=True, episode_count=count, **RECORD)
+
+
+@pytest.mark.asyncio
+async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job, native_tracker, native_catalog, animez_transport):
+    _, _, replies, _ = animez_transport
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.tv_pack, native_job.episode, native_job.type = True, "", "REMUX"
+    native_job.answers.update({"animez.specials": "yes", "animez.extras": "yes"})
+    native_job.filelist = ["Example S01E01.mkv", "Example S01E02.mkv", "SP01.mkv", "NCOP.mkv"]
+    pack(job, 1, 2, "SP01.mkv", "NCOP.mkv")
+    await native_tracker.get_payload_preview(native_job)
+    assert native_job.animez_review["episodes"] == "01-02"
+    assert native_job.animez_review["collection"] == "Complete"
+    assert native_job.animez_review["files"]["specials"] == ["SP01.mkv"]
+    assert native_job.animez_review["files"]["extras"] == ["NCOP.mkv"]

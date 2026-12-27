@@ -465,6 +465,7 @@ _config_loaded_once = False
 if Path(_config_path).exists():
     try:
         from src.torrent_clients.injection import remember_config
+
         remember_config(Path(_config_path))
         from data.config import config as _imported_config  # pyright: ignore[reportMissingImports,reportUnknownVariableType]
 
@@ -594,6 +595,7 @@ async def validate_tracker_logins(meta: Meta, trackers: list[str] | str | None =
                 else:
                     login = await tracker_class.validate_credentials(meta)
 
+                status_dict[tracker_name]["credentials_failed"] = not bool(login)
                 if not login:
                     status_dict[tracker_name]["skipped"] = True
 
@@ -601,7 +603,7 @@ async def validate_tracker_logins(meta: Meta, trackers: list[str] | str | None =
             except Exception as e:
                 status_dict = meta.tracker_status
                 logger.error(f"[red]Error validating {tracker_name}: {e}[/red]")
-                status_dict[tracker_name]["skipped"] = True
+                status_dict[tracker_name].update(skipped=True, credentials_failed=True)
                 return tracker_name, False
 
         # Run all tracker validations concurrently
@@ -1839,7 +1841,10 @@ async def _process_meta_screens(
             # additions remain local until this normal hosting stage, even if
             # the original remote list already satisfies the cutoff.
             needs_shared_image_host = any(
-                tracker != "PEERGARDEN" and (tracker not in {"HDBITS", "PTERCLUB"} or not tracker_class_map[tracker](config=config).rehost_images) for tracker in meta.trackers
+                tracker != "PEERGARDEN"
+                and not getattr(tracker_class_map.get(tracker), "local_screenshot_attachments", False)
+                and (tracker not in {"HDBITS", "PTERCLUB"} or not tracker_class_map[tracker](config=config).rehost_images)
+                for tracker in meta.trackers
             )
             needs_review_image_host = "PEERGARDEN" in meta.trackers and bool(reviewed_uploads)
             if (
@@ -2251,7 +2256,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
         "uploadscreens_manager",
     )
     if not meta.imghost:
-        meta.imghost = config["DEFAULT"]["img_host_1"]
+        meta.imghost = config["DEFAULT"].get("img_host_1", "")
         try:
             has_oeimg_config = any(config["DEFAULT"].get(key) == "oeimg" for key in config["DEFAULT"] if key.startswith("img_host_"))
             if has_oeimg_config:
@@ -2404,6 +2409,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             "ASIANCINEMA",
             "AITHER",
             "AMIGOSSHARE",
+            "ANIMEZ",
             "BJSHARE",
             "BRASILTRACKER",
             "CAPYBARABR",
@@ -2639,6 +2645,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
     webui_events.stage("torrent", "done")
 
     from src.torrent_clients.injection import prepare_routing
+
     prepare_routing(config, meta)
     await write_meta_file(meta)
     _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)

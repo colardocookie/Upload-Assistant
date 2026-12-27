@@ -1,6 +1,6 @@
-# AnimeZ offline review
+# AnimeZ review and experimental upload
 
-The standalone `prepare` and `verify` commands read local files only. The TrueNAS test build also offers AnimeZ through the normal tracker selector. See the setup below before selecting it for a real upload.
+The standalone `prepare` and `verify` commands read local files only. The TrueNAS build also offers an **experimental** member-form uploader. The adapter tests use simulated HTTP responses. The current live editor, publication payload and download behavior still need confirmation before unattended use.
 
 ## Prepare a manual review
 
@@ -20,9 +20,11 @@ For a single episode, omit `--episodes` if UA already knows the number. For a pa
 
 Use `--specials` only for pack specials sharing the same AniDB entry. Use `--extras` for eligible remux extras. Upload OVAs and ONAs separately. Never rename the original video files.
 
-The JSON preview includes a suggested title, collection label, technical fields, manual checks, the base torrent and up to nine distinct captures from the job's main screenshot manifest. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. The tool avoids guessing RAW from missing subtitle data. Check the full English MediaInfo report for completeness and personal paths before sharing.
+The JSON preview includes a suggested title, collection label, technical fields, manual checks, the base torrent and up to nine distinct captures from the job's screenshot manifest. For packs the review can also use episode captures from `FILE_*` groups. It rejects invalid or incorrectly sized images and deduplicates by decoded pixels. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. The tool avoids guessing RAW from missing subtitle data. Check the full English MediaInfo report for completeness and personal paths before sharing.
 
 The preview supports MKV, MP4 and AVI video in private v1 torrents. OGG/OGM requires confirmation that no better version exists. It checks common progressive resolutions from 480p to 2160p and requires six to nine PNG/JPEG screenshots at source dimensions under 20 MB each. It checks recognized MediaInfo fields for codecs, bit depth and the 128 kb/s audio minimum with its WEB-DL exception. Verify embedded or standalone AC-3 compatibility for TrueHD. One representative MediaInfo report cannot establish consistency across a pack.
+
+The review counts regular videos separately from recognized specials and extras. The declared range must match the regular file count. Duplicate episode numbers, mixed seasons, out-of-range episodes and mismatched special or extra declarations block submission. Check the file lists in the preview, especially for unusual naming. Eligibility questions such as ambiguous episode labels, ongoing TV ownership, mixed containers and MediaInfo exceptions require interactive confirmation before a draft can be created. General reminders remain visible in the review.
 
 Disc structures, printed media, audiobooks and entries without matching MAL metadata are outside this tool's scope. The local 16 MiB torrent limit is a tool limit. The managed base torrent is a comparison reference and may contain a placeholder announce. **Do not upload or seed the UA base.**
 
@@ -44,9 +46,9 @@ Keep the original AnimeZ download private. Use the base path from the preview, r
 python -m src.trackers.animez verify tmp/example/BASE.torrent downloaded.torrent
 ```
 
-If available, supply `--source` with the exact source tag and `--expected-hash` with the site's 40-character v1 info hash. Without them the tool checks for a nonempty source and reports the resulting hash. It cannot establish site provenance, account ownership or publication status. It compares torrent metadata, without reading the actual media or modifying either torrent.
+If available, supply `--source` with the exact source tag and `--expected-hash` with the site's 40-character v1 info hash. By default it accepts `ANIMEZ` or `AnimeZ.to` (case insensitive) and reports the resulting hash. The finalized torrent must include a positive integer or nonblank byte string for entropy. It cannot establish site provenance, account ownership or publication status. It compares torrent metadata, without reading the actual media or modifying either torrent.
 
-The comparison permits changes to source and entropy. Other info fields, including ordered paths, lengths and pieces, must match. It conservatively requires canonical encoding and a single HTTPS announce on animez.to or a subdomain, without extra trackers or web seeds. If verification fails, review the original download and job selection before proceeding.
+The comparison permits changes to source and entropy. Other info fields, including ordered paths, lengths and pieces, must match. It conservatively requires canonical encoding and a single personal HTTPS announce on animez.to or a subdomain, without extra trackers or web seeds. A website root is insufficient. A personal announce in the reference must match the download exactly. If verification fails, review the original download and job selection before proceeding.
 
 ## Evidence and open questions
 
@@ -65,7 +67,7 @@ Run the inspector against simulated forms with `node --test tests/animez_form_in
 ## Test the upload adapter offline
 
 ```sh
-python -m pytest -q tests/test_animez.py
+python -m pytest -q tests/test_animez.py tests/test_anidb_titles.py tests/test_upload_image_host_selection.py
 ```
 
 The adapter in `src/trackers/AVISTAZ/animez.py` follows ExoticaZ's draft, image, publish and download sequence with the archived AnimeZ routes. It accepts an injected HTTP session, a reviewed AnimeZ catalog selection and explicit form values for resolution, rip type, collection and language IDs. Tests use `httpx.MockTransport` and fictional torrents. No account or client setup is needed for the tests.
@@ -76,8 +78,31 @@ After publication the adapter downloads the torrent through the same session, re
 
 1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt`. Set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce URL in the UA config.
 2. Select **AnimeZ** in the WebUI or use `--trackers ANIMEZ` with your release. UA matches the AnimeZ catalog using the release's MyAnimeList ID and searches for duplicates. If UA can't find the MAL ID during prep, set it with `--mal`.
-3. Confirm the upload in UA. The adapter infers collection type, resolution, rip type, episode coverage, and language selections from the release. It uses the member form's values when those options are visible to UA. If multiple catalog entries match or an option can't be inferred, UA asks for it in the CLI or WebUI. AnimeZ requires six to nine distinct full-size screenshots; for season packs UA supplements `main` captures with episode captures (`FILE_*`) when needed, and otherwise captures any missing screenshots automatically when the local video is available.
+3. Check the catalog entry, title, coverage and warnings before confirming. For a dry run use `--debug`. Debug uses a local provisional title and skips member-site writes. AnimeZ accepts local screenshots directly. No external image host is required for AnimeZ alone. Other selected trackers can still require hosting.
+4. Review potential duplicates even if an existing name lacks a season, source or resolution. UA combines matches from the initial and preferred-title searches by torrent ID and checks again after a scheduled wait. Uncertain coverage or group ownership requires review. A generic duplicate override cannot approve it unattended.
 
-UA previews and submits the same AnimeZ-formatted title when the information is available. If AnimeZ returns only a catalog or romanized name, UA automatically resolves the exact AniDB `type="main"` title using the catalog's AniDB ID (or an unambiguous MAL → AniDB mapping from ARM) against AniDB's daily `anime-titles.xml.gz` dump (cached locally for at least 24 hours). Only when no unambiguous AniDB main title can be resolved automatically does an interactive run ask you to confirm it before the confirmation preview (or you can override with `--answer animez.title="AniDB Main Title"`). When confirmation is still pending, or in `--debug` / unattended runs, UA displays a `[Provisional]` AnimeZ title in the preview and still blocks draft creation until the AniDB main title is confirmed. The formatter keeps years that belong to the AniDB title and uses Complete for a movie or when a finished entry's episode count matches the release. Use `--answer animez.specials=yes` or `--answer animez.extras=yes` when an eligible release includes those files.
+### What the confirmation covers
 
-A per-release JSON file is no longer used. For a dry run, add `--debug`. The live write sequence starts with an AnimeZ draft. If a write times out, check the existing draft or torrent before retrying. After a successful publish, UA downloads and verifies the finalized site torrent before adding it to the configured client.
+UA treats `--answer animez.entry=2` as catalog ID 2. The review binds the selected catalog record, MAL ID, catalog AniDB ID when present, exact main title and coverage. A changed catalog record requires a fresh review. UA checks the release files again if inputs change. Movies default to Complete. A finished TV pack qualifies for Complete when its coverage starts at episode 1 and reaches the catalog count. Use `--answer animez.specials=yes` or `--answer animez.extras=yes` only for eligible files.
+
+If the catalog lacks a main title, UA uses its AniDB ID or an unambiguous MAL mapping from ARM to look up the exact `type="main"` title. If unavailable, confirm the title interactively or supply `--answer animez.title="AniDB Main Title"`. Saved title answers are scoped to the selected identity. A provisional title cannot be submitted.
+
+AniDB dump refreshes share a lock and persisted attempt time across sessions. The download has a 45-second deadline, a 16 MiB transfer limit and a 32 MiB expanded limit. Successful refreshes are spaced at least 24 hours apart. Failed refreshes retain stale titles and start an hour-long cooldown. Clearing cached titles preserves refresh timing. Disabled caching, a disabled provider or zero TTL skips the daily dump. A read-only cache can supply existing titles without starting a refresh.
+
+UA requires six to nine distinct local PNG/JPEG captures. Imported URLs do not count. When possible, UA captures the missing number from the local video, then validates the result again. Unknown subtitle data does not imply `[RAW]`. Valid explicit language and resolution answers take precedence over inference. Ambiguous language variants require an exact option ID.
+
+### Drafts, recovery and client handoff
+
+The uploader expects an authenticated editor for the draft ID and uses its field names, including `audio_language_ids` and `subtitle_language_ids`. JavaScript-loaded controls may require a manual form value. The adapter retains screenshot IDs and repeats them for an advertised `screenshot_ids`, `screenshots` or `image_ids` field. Otherwise it assumes the upload attached them to the draft. **The live field names, attachment behavior, publish response and finalized source and entropy formats remain unverified.** Use the read-only inspector above to compare the live controls.
+
+Before the first write UA reserves `animez-workflow.json` in the release directory. An ordinary retry is safe only before that point. If interrupted, check the member site and reconcile the existing draft or torrent before any further submission. Keep the job and its marker until reconciliation.
+
+| State | Meaning |
+| --- | --- |
+| `draft_attempted` or `draft_uncertain` | A draft may exist even without a returned ID. |
+| `draft_created` | UA has the draft ID. Check its editor and attachments. |
+| `publish_uncertain` | Check whether the draft has already been published. |
+| `published_pending_download` | Publication succeeded. Obtain and verify the finalized torrent. |
+| `finalized_verified` | The downloaded torrent matched the submitted payload and personal announce. Check client handoff and seeding separately. |
+
+Only verified site bytes go to the client. Client acceptance alone cannot establish active seeding. Release logs and the workflow marker are excluded from shareable manual packages.

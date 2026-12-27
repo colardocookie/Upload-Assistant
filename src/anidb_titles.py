@@ -6,35 +6,35 @@ import asyncio
 import gzip
 import io
 import json
-import os
 import time
-import xml.etree.ElementTree as ET
+import zlib
 from contextlib import suppress
+from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, cast
+from xml.etree.ElementTree import ParseError
 
 import httpx
+from defusedxml import ElementTree
 
 from src.console import logger
 from src.metadata_cache import cache_for, is_cache_miss
+from src.resource_coordinator import exclusive_file_lock
 
 ARM_IDS_URL = "https://arm.haglund.dev/api/v2/ids"
 ANIDB_TITLES_URL = "https://anidb.net/api/anime-titles.xml.gz"
 ANIDB_USER_AGENT = "Upload-Assistant/1.0 (+https://github.com/wastaken7/Upload-Assistant)"
 ANIDB_MIN_TTL_SECONDS = 24 * 3600
-ANIDB_DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+_DOWNLOAD_DEADLINE = 45
+_MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
 ANIDB_FAILURE_COOLDOWN_SECONDS = 3600
 _MAX_TITLES_XML_BYTES = 32 * 1024 * 1024
 
-_LOCKS: dict[Path, asyncio.Lock] = {}
-_MEMORY_TITLES: dict[Path, tuple[float, dict[str, str]]] = {}
-_FAILURE_UNTIL: dict[Path, float] = {}
-
 
 def clear_anidb_title_cache() -> None:
-    """Clear in-process AniDB title cache state (for tests)."""
-    _MEMORY_TITLES.clear()
-    _FAILURE_UNTIL.clear()
+    """Drop the last parsed index. The persisted refresh interval still applies."""
+    _parse_disk_titles.cache_clear()
 
 
 def _positive_int(value: object) -> int:
@@ -52,11 +52,7 @@ def _extract_anidb_id(payload: object) -> int:
     if isinstance(payload, dict):
         return _positive_int(cast(dict[str, Any], payload).get("anidb"))
     if isinstance(payload, list):
-        found = {
-            aid
-            for item in cast(list[object], payload)
-            if isinstance(item, dict) and (aid := _positive_int(cast(dict[str, Any], item).get("anidb"))) > 0
-        }
+        found = {aid for item in cast(list[object], payload) if isinstance(item, dict) and (aid := _positive_int(cast(dict[str, Any], item).get("anidb"))) > 0}
         return next(iter(found)) if len(found) == 1 else 0
     return 0
 
@@ -72,14 +68,12 @@ def parse_anidb_main_titles(raw: bytes) -> dict[str, str]:
         xml_bytes = raw
     if len(xml_bytes) > _MAX_TITLES_XML_BYTES:
         raise ValueError("AniDB title dump exceeds maximum supported size")
-    head = xml_bytes[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-        raise ValueError("Refusing XML with DTD or entity declarations")
-
     titles: dict[str, str] = {}
     current_aid = ""
     current_main = ""
-    for event, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("start", "end")):
+    events = ElementTree.iterparse(io.BytesIO(xml_bytes), events=("start", "end"), forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    _, root = next(events)
+    for event, elem in events:
         tag = elem.tag.rsplit("}", 1)[-1]
         if event == "start" and tag == "anime":
             aid = _positive_int(elem.attrib.get("aid"))
@@ -97,19 +91,24 @@ def parse_anidb_main_titles(raw: bytes) -> dict[str, str]:
             current_aid = ""
             current_main = ""
             elem.clear()
+            root.clear()
     return titles
-
-
-def _titles_cache_path(base_dir: str | Path, config: dict[str, Any] | None) -> tuple[Path, int]:
-    cache = cache_for(base_dir, config)
-    ttl_seconds = max(ANIDB_MIN_TTL_SECONDS, cache.ttl("anidb", "anime_titles") or ANIDB_DEFAULT_TTL_SECONDS)
-    return (cache.root / "anidb" / "anime_titles_main.json").resolve(), ttl_seconds
 
 
 def _read_disk_titles(path: Path) -> tuple[float, dict[str, str]] | None:
     try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _parse_disk_titles(path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+@lru_cache(maxsize=1)
+def _parse_disk_titles(path: Path, _mtime: int, _size: int, _inode: int) -> tuple[float, dict[str, str]] | None:
+    # Always stat first so normal cache clearing and another process's refresh invalidate this index.
+    try:
         data: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     if not isinstance(data, dict):
         return None
@@ -122,12 +121,43 @@ def _read_disk_titles(path: Path) -> tuple[float, dict[str, str]] | None:
     return float(expires_at), parsed
 
 
-def _write_disk_titles(path: Path, fetched_at: float, expires_at: float, titles: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".tmp.{os.getpid()}")
-    payload = {"version": 1, "fetched_at": fetched_at, "expires_at": expires_at, "titles": titles}
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    temporary.replace(path)
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+async def _download_titles(client: httpx.AsyncClient) -> bytes:
+    headers = {"User-Agent": ANIDB_USER_AGENT, "Accept-Encoding": "identity"}
+    data = bytearray()
+    async with client.stream("GET", ANIDB_TITLES_URL, headers=headers, follow_redirects=False) as response:
+        response.raise_for_status()
+        if int(response.headers.get("Content-Length", 0)) > _MAX_DOWNLOAD_BYTES:
+            raise ValueError("Oversized AniDB response")
+        # Raw chunks avoid HTTP-level decompression ahead of our gzip limit.
+        if response.is_stream_consumed:  # Pre-buffered transport (e.g. MockTransport).
+            if len(response.content) > _MAX_DOWNLOAD_BYTES:
+                raise ValueError("Oversized AniDB response")
+            return response.content
+        async for chunk in response.aiter_raw(chunk_size=64 * 1024):
+            if len(data) + len(chunk) > _MAX_DOWNLOAD_BYTES:
+                raise ValueError("Oversized AniDB response")
+            data.extend(chunk)
+    return bytes(data)
+
+
+def _retry_after(path: Path) -> float:
+    try:
+        return float(json.loads(path.read_text(encoding="utf-8"))["retry_after"])
+    except FileNotFoundError:
+        return 0.0
 
 
 async def _load_anidb_titles(
@@ -136,52 +166,47 @@ async def _load_anidb_titles(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, str]:
-    path, ttl_seconds = _titles_cache_path(base_dir, config)
-    now = time.time()
-    cached = _MEMORY_TITLES.get(path)
-    if cached is not None and cached[0] >= now:
-        return cached[1]
-
-    lock = _LOCKS.setdefault(path, asyncio.Lock())
-    async with lock:
-        now = time.time()
-        cached = _MEMORY_TITLES.get(path)
-        if cached is not None and cached[0] >= now:
-            return cached[1]
-
-        stale_titles: dict[str, str] = {}
-        disk = await asyncio.to_thread(_read_disk_titles, path)
-        if disk is not None:
-            disk_expires, disk_titles = disk
-            if disk_expires >= now and disk_titles:
-                _MEMORY_TITLES[path] = (disk_expires, disk_titles)
-                return disk_titles
-            stale_titles = disk_titles
-
-        if _FAILURE_UNTIL.get(path, 0.0) >= now:
-            return stale_titles
-
-        try:
-            if client is not None:
-                response = await client.get(ANIDB_TITLES_URL, headers={"User-Agent": ANIDB_USER_AGENT}, follow_redirects=True)
-            else:
-                async with httpx.AsyncClient(timeout=30.0) as owned:
-                    response = await owned.get(ANIDB_TITLES_URL, headers={"User-Agent": ANIDB_USER_AGENT}, follow_redirects=True)
-            response.raise_for_status()
-            titles = await asyncio.to_thread(parse_anidb_main_titles, response.content)
-            if not titles:
-                raise ValueError("AniDB title dump contained no main titles")
-        except (httpx.HTTPError, OSError, ET.ParseError, ValueError) as exc:
-            logger.debug(f"ANIMEZ: AniDB title dump unavailable: {exc}", extra={"markup": False})
-            _FAILURE_UNTIL[path] = now + ANIDB_FAILURE_COOLDOWN_SECONDS
-            return stale_titles
-
-        expires_at = now + ttl_seconds
-        _MEMORY_TITLES[path] = (expires_at, titles)
-        _FAILURE_UNTIL.pop(path, None)
-        with suppress(OSError):
-            await asyncio.to_thread(_write_disk_titles, path, now, expires_at, titles)
-        return titles
+    cache = cache_for(base_dir, config)
+    ttl = cache.ttl("anidb", "anime_titles")
+    # Never request a daily dump if we cannot coordinate its reuse across sessions.
+    if not cache.is_enabled("anidb") or not ttl:
+        return {}
+    path = cache.root / "anidb" / "anime_titles_main.json"
+    # Rate-limit state is independent of cached content and survives --clear-cache.
+    attempts = path.with_suffix(".state")
+    disk = await asyncio.to_thread(_read_disk_titles, path)
+    if disk and disk[1] and disk[0] > time.time():
+        return disk[1]
+    stale = disk[1] if disk else {}
+    try:
+        async with exclusive_file_lock(path.with_suffix(".lock"), wait_seconds=_DOWNLOAD_DEADLINE + 5):
+            disk = await asyncio.to_thread(_read_disk_titles, path)
+            now = time.time()
+            stale = disk[1] if disk else {}
+            if (stale and disk and disk[0] > now) or await asyncio.to_thread(_retry_after, attempts) > now:
+                return stale
+            # Reserve before I/O so a killed process cannot trigger a download storm.
+            await asyncio.to_thread(_atomic_json, attempts, {"attempt": now, "retry_after": now + ANIDB_MIN_TTL_SECONDS})
+            try:
+                async with asyncio.timeout(_DOWNLOAD_DEADLINE):
+                    if client is None:
+                        async with httpx.AsyncClient(timeout=30) as owned:
+                            raw = await _download_titles(owned)
+                    else:
+                        raw = await _download_titles(client)
+                titles = await asyncio.to_thread(parse_anidb_main_titles, raw)
+                if not titles:
+                    raise ValueError("No main titles")
+            except (httpx.HTTPError, OSError, EOFError, zlib.error, ParseError, ValueError) as exc:
+                logger.debug("ANIMEZ: AniDB title dump unavailable (%s)", type(exc).__name__)
+                await asyncio.to_thread(_atomic_json, attempts, {"attempt": now, "retry_after": time.time() + ANIDB_FAILURE_COOLDOWN_SECONDS})
+                return stale
+            with suppress(OSError):
+                await asyncio.to_thread(_atomic_json, path, {"version": 1, "fetched_at": now, "expires_at": now + ttl, "titles": titles})
+            return titles
+    except OSError, ValueError, TypeError, KeyError:
+        # Read-only cache, malformed coordination data, or another slow downloader.
+        return stale
 
 
 async def anidb_id_for_mal(
@@ -231,6 +256,19 @@ async def anidb_main_title(
     return titles.get(str(anidb_id), "")
 
 
+async def resolve_anidb_identity(
+    *,
+    mal_id: int,
+    anidb_id: int = 0,
+    base_dir: str | Path = "",
+    config: dict[str, Any] | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[int, str]:
+    """Keep the mapped AniDB ID with the title it identifies."""
+    aid = anidb_id if anidb_id > 0 else await anidb_id_for_mal(mal_id, base_dir, config, client=client)
+    return aid, await anidb_main_title(aid, base_dir, config, client=client)
+
+
 async def resolve_anidb_main_title(
     *,
     mal_id: int,
@@ -240,7 +278,5 @@ async def resolve_anidb_main_title(
     client: httpx.AsyncClient | None = None,
 ) -> str:
     """Resolve the exact AniDB main title from an AniDB ID or MyAnimeList ID."""
-    aid = anidb_id if anidb_id > 0 else await anidb_id_for_mal(mal_id, base_dir, config, client=client)
-    if aid <= 0:
-        return ""
-    return await anidb_main_title(aid, base_dir, config, client=client)
+    _, title = await resolve_anidb_identity(mal_id=mal_id, anidb_id=anidb_id, base_dir=base_dir, config=config, client=client)
+    return title

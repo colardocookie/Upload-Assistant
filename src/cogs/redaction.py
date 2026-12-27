@@ -40,6 +40,14 @@ class PathAwareEncoder(json.JSONEncoder):
         return super().default(o)
 
 
+# Announce paths may carry an opaque credential on either side of /announce.
+_ANNOUNCE_PATH = re.compile(r"""(?P<origin>(?:https?|udp)://[^/\s"'<>]+)?/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>]|$)(?:[/?#][^\s"'<>]*)?""", re.I)
+
+
+def redact_announces(text: str) -> str:
+    return _ANNOUNCE_PATH.sub(r"\g<origin>/[REDACTED]", text) if "announce" in text.lower() else text
+
+
 class Redaction:
     @staticmethod
     def extract_json_blocks(text: str) -> list[tuple[int, int]]:
@@ -123,8 +131,7 @@ class Redaction:
 
                 val = val[:start] + redacted_str + val[end:]
 
-            # Redact passkeys in announce URLs (e.g. /<passkey>/announce)
-            val = re.sub(r"(?<=/)[a-zA-Z0-9]{10,}(?=/announce)", "[REDACTED]", val)
+            val = redact_announces(val)
             # Redact content between /proxy/ and /api (e.g. /proxy/<secret>/api)
             val = re.sub(r"(?<=/proxy/)[^/]+(?=/api)", "[REDACTED]", val)
             # Redact query params like ?passkey=... or &token=...

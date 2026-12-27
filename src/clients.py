@@ -280,6 +280,9 @@ class Clients(QbittorrentClientMixin, RtorrentClientMixin, DelugeClientMixin, Tr
             except Exception as e:
                 await record_event_async("api", service=client_name, operation="torrent_client_add", outcome="error", duration_ms=(time.monotonic() - operation_started) * 1000)
                 logger.info(f"[bold red]Failed to add torrent to {client_name}: {e}")
+        if not cross and tracker == "ANIMEZ":
+            # Client acceptance does not establish that a peer has started seeding.
+            meta.tracker_status.setdefault(tracker, {})["client_status"] = "added" if added_to_a_client else "not_added"
         if cross and added_to_a_client:
             # One cross-seed per tracker, however many clients received it.
             await record_event_async("post_upload", service="cross_seed", operation="injected", outcome="success", destination=str(tracker).replace(" ", "").upper())

@@ -60,6 +60,7 @@ class Meta:
     aither_trumpable: list[dict[str, Any]] | None = field(default_factory=list)
     aka: str = ""
     anime: bool = False
+    animez_review: dict[str, Any] = field(default_factory=dict)
     anon: bool = False
     # Pre-answers from --answer KEY=VALUE (see src/manual_input.py).
     answers: dict[str, str] = field(default_factory=dict)
@@ -704,7 +705,8 @@ class Meta:
         memo[id(self)] = new
         for name, default, factory in _field_specs(Meta):
             value = getattr(self, name)
-            if value is not None:
+            # Unknown subtitles are distinct from a confirmed absence of subtitles.
+            if value is not None or name == "subtitle_languages":
                 value = deepcopy(value, memo)
             elif factory is not None:
                 value = factory()
@@ -765,7 +767,8 @@ class Meta:
         res: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if val is not None:
+            # Local validation stamps are valid only within this process.
+            if f.name != "animez_review" and (val is not None or f.name == "subtitle_languages"):
                 res[f.name] = val
         return res
 

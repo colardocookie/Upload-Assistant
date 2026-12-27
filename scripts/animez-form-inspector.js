@@ -12,7 +12,7 @@
   const forms = [...document.forms].flatMap(form => {
     const fields = [...form.elements].filter(field => field.name);
     const isUploadForm = fields.some(field =>
-      ['anime_id', 'rip_type', 'collection_type'].includes(key(field.name)) ||
+      ['anime_id', 'rip_type', 'collection_type', 'audio_language_ids', 'subtitle_language_ids', 'is_draft'].includes(key(field.name)) ||
       (field.type === 'file' && ['torrent', 'torrent_file'].includes(key(field.name)))
     );
     if (!isUploadForm) return [];

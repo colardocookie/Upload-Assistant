@@ -28,7 +28,7 @@ def _is_shareable(relative: Path, shareable_torrents: set[str]) -> bool:
     from earlier runs may still contain them. They stay in the release folder
     for the client and manual use, but are never shared.
     """
-    if ".client" in relative.parts:
+    if ".client" in relative.parts or relative.name.casefold().endswith(".log") or relative.name == "animez-workflow.json":
         return False
     if len(relative.parts) == 1:
         # Match the name, not Path.suffix: an archive for a title with no

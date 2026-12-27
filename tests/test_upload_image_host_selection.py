@@ -20,6 +20,8 @@ from src.temp_paths import screenshots_dir
 @pytest.mark.parametrize(
     "trackers, tracker_config, hosting_mode",
     [
+        (["ANIMEZ"], {}, "native"),
+        (["ANIMEZ", "AITHER"], {}, "shared"),
         (["HDBITS"], {}, "native"),
         (["HDBITS"], {"HDBITS": {"img_rehost": True}}, "native"),
         (["HDBITS"], {"HDBITS": {"img_rehost": False}}, "shared"),
@@ -77,11 +79,13 @@ async def test_shared_screenshot_hosting(tmp_path, monkeypatch, debug, trackers,
         meta.image_list = [
             {"img_url": "https://images.example/screen.png", "raw_url": "https://images.example/screen.png", "web_url": "https://images.example/screen"}
         ] * meta.screens
+        return None
 
     screenshots = AsyncMock(side_effect=take_screenshots)
     hosting = AsyncMock(side_effect=host_screenshots)
     monkeypatch.setattr(upload, "aiofiles", aiofiles, raising=False)
-    monkeypatch.setattr(upload, "config", {"DEFAULT": {"img_host_1": "ptscreens"}, "TRACKERS": {"HDBITS": {}, "PTERCLUB": {}, **tracker_config}})
+    defaults = {} if trackers == ["ANIMEZ"] else {"img_host_1": "ptscreens"}
+    monkeypatch.setattr(upload, "config", {"DEFAULT": defaults, "TRACKERS": {"HDBITS": {}, "PTERCLUB": {}, **tracker_config}})
     monkeypatch.setattr(upload, "Prep", lambda **_kwargs: SimpleNamespace(gather_prep=AsyncMock(return_value=meta)))
     monkeypatch.setattr(upload.TrackerSetup, "filter_unsupported_trackers", lambda _self, _meta: None)
     monkeypatch.setattr(upload, "name_manager", SimpleNamespace(get_name=AsyncMock(return_value=("Example", "Example", "Example", []))), raising=False)

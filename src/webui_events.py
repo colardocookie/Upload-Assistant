@@ -706,12 +706,15 @@ def tracker_result(
     *,
     link: Any = None,
     torrent_id: Any = None,
+    workflow_state: str | None = None,
     message: Any = None,
     duration: float | None = None,
 ) -> None:
     if not _wants_details() or status not in TRACKER_STATUSES:
         return
     payload: dict[str, Any] = {"tracker": plain_text(tracker, 64), "status": status}
+    if workflow_state:
+        payload["workflow_state"] = workflow_state
     # Some sites use a hash as the torrent ID (an info hash or a release GUID); it is public.
     url = _http_link(link, public_ids=(torrent_id,))
     if url:
@@ -796,6 +799,8 @@ def publish_tracker_statuses(tracker_status: Mapping[str, Any], *, final: bool =
         message = status.get("status_message") or DEFAULT_STATUS_MESSAGES.get(resolved)
         if resolved == "failed":
             # A torrent ID or link means the site accepted the upload before a later step failed.
-            tracker_result(str(tracker), resolved, link=status.get("torrent_link"), torrent_id=status.get("torrent_id"), message=message)
+            tracker_result(
+                str(tracker), resolved, link=status.get("torrent_link"), torrent_id=status.get("torrent_id"), message=message, workflow_state=status.get("workflow_state")
+            )
             continue
         tracker_result(str(tracker), resolved, message=message)

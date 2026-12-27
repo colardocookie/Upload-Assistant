@@ -107,14 +107,22 @@ def record_gui_event(process_state: dict[str, object], event: Mapping[str, objec
     results = cast(dict[tuple[int, str], tuple[str, bool]], process_state.setdefault("tracker_results", {}))
     key = (item, tracker.upper())
     previous_status, previous_accepted = results.get(key, ("", False))
-    if status == "pending" and previous_status not in ("", "pending"):
+    if status == "pending" and previous_status not in ("", "pending") and not event.get("workflow_state"):
         # A retry reports its trackers as pending again; keep the last terminal
         # result so an interrupted retry leaves the tracker retryable.
         return
     # A torrent ID or link on a failed result means the site accepted the upload
     # before a later step (e.g. downloading its .torrent) failed; a final
     # snapshot of the same failure may not carry them again.
-    accepted = bool(event.get("torrent_id") or event.get("link")) or (status == "failed" and previous_status == "failed" and previous_accepted)
+    uncertain = tracker.upper() == "ANIMEZ" and event.get("workflow_state") in {
+        "draft_attempted",
+        "draft_uncertain",
+        "draft_created",
+        "publish_uncertain",
+        "published_pending_download",
+        "finalized_verified",
+    }
+    accepted = bool(uncertain or event.get("torrent_id") or event.get("link")) or (status in {"pending", "failed"} and previous_accepted)
     results[key] = (status, accepted)
 
 

@@ -88,3 +88,16 @@ test("keeps only the names and types of sensitive or unrelated fields", () => {
 test("ignores an unrelated form", () => {
   assert.deepEqual(inspect([{ elements: [field("search", "search", "query"), field("resolution", "select-one", "1080p")] }]), []);
 });
+
+test("finds editor-only aliases even before JS populates choices", () => {
+  const [form] = inspect([{
+    action: "/torrents/73", method: "post", elements: [
+      field("audio_language_ids[]", "select-multiple", "", { selectedOptions: [] }),
+      field("subtitle_language_ids", "select-one", ""),
+      field("screenshot_ids[]", "hidden", "private-id"),
+    ]
+  }]);
+  assert.deepEqual(form.fields.map(f => f.name), ["audio_language_ids[]", "subtitle_language_ids", "screenshot_ids[]"]);
+  assert.deepEqual(form.fields[0].selected, []);
+  assert.equal(JSON.stringify(form).includes("private-id"), false);
+});

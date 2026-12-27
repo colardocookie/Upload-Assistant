@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import traceback
+import warnings
 from pathlib import Path
 from typing import Any, cast
 
@@ -274,9 +275,13 @@ class CookieValidator:
         cookie_jar = http.cookiejar.MozillaCookieJar(cookie_file)
 
         try:
-            cookie_jar.load(ignore_discard=True, ignore_expires=True)
-        except http.cookiejar.LoadError as e:
-            logger.info(f"{tracker}: Failed to load the cookie file: {e}")
+            # The stdlib may also warn with a traceback containing the malformed field.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=r"http\.cookiejar bug!", category=UserWarning)
+                cookie_jar.load(ignore_discard=True, ignore_expires=True)
+        except http.cookiejar.LoadError:
+            # LoadError includes the full malformed line, including cookie values.
+            logger.info(f"{tracker}: Failed to load the cookie file.")
             logger.info(f"{tracker}: Please ensure the cookie file is in the correct format (Netscape).")
             return None
         except FileNotFoundError:

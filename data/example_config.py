@@ -744,6 +744,7 @@ config: dict[str, Any] = {
             "inject_delay": 0,
         },
         "ANIMEZ": {
+            "cli_alias": "ANZ",
             # Export AnimeZ member cookies to data/cookies/ANIMEZ.txt.
             "announce_url": "",
             "anon": False,

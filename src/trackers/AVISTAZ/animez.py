@@ -1,20 +1,22 @@
 """AnimeZ web adapter for the ExoticaZ-style draft workflow."""
 
+import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from http.cookiejar import CookieJar
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup, Tag
 
-from src import payload_preview
-from src.anidb_titles import resolve_anidb_main_title
+from src import payload_preview, webui_events
+from src.anidb_titles import resolve_anidb_identity
 from src.console import PromptBlockedError, check_prompt_allowed, logger
 from src.cookie_auth import CookieValidator
 from src.dupe_checking import DupeEntry
@@ -22,25 +24,29 @@ from src.exceptions import TrackerRuleError
 from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer
 from src.meta import Meta
 from src.slot_rules.profile import language_code
-from src.trackers.animez import FORMATS, MAX_TORRENT, RESOLUTIONS, VIDEO_EXTENSIONS, _media_tags, _screens, make_candidate, prepare, review_title, verify_candidate
+from src.slot_rules.trackers.animez import evidence
+from src.trackers.animez import (
+    FORMATS,
+    MAX_TORRENT,
+    RESOLUTIONS,
+    VIDEO_EXTENSIONS,
+    AnimeZReleaseReview,
+    MissingScreenshotsError,
+    classify_video,
+    make_candidate,
+    media_tags,
+    prepare,
+    review_title,
+    verify_candidate,
+)
+from src.trackers.animez import AnimeZSelection as AnimeZSelection
 
 ORIGIN = "https://animez.to"
 PROVISIONAL_PREFIX = "[Provisional] "
-LANGUAGE_IDS = {"aa": "2", "en": "45", "ja": "80"}
+AUDIO_NAMES = ("languages", "audio_languages", "audio_language_ids")
+SUBTITLE_NAMES = ("subtitles", "subtitle_languages", "subtitle_language_ids")
+IMAGE_NAMES = ("screenshot_ids", "screenshots", "image_ids")
 VIDEO_RIPS = {"WEBDL": "WEB-DL", "WEBRIP": "WEBRip", "HDTV": "HDTV", "SDTV": "SDTV", "DVDRIP": "DVDRip"}
-
-
-class AnimeZSelection(TypedDict):
-    anime_id: int
-    mal_id: int
-    title: str
-    year: int
-    format_name: str
-    episodes: NotRequired[str | None]
-    complete: NotRequired[bool]
-    airing: NotRequired[str | None]
-    specials: NotRequired[bool]
-    extras: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,7 @@ class AnimeZFormValues:
 class AnimeZUploadForm:
     token: str = field(repr=False)
     options: dict[str, dict[str, str]]
+    controls: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -83,6 +90,7 @@ class AnimeZUpload:
     torrent_id: int
     torrent: Path
     info_hash: str
+    screenshot_ids: tuple[str, ...] = ()
 
 
 class AnimeZUploadError(RuntimeError):
@@ -109,25 +117,72 @@ def _json_object(response: httpx.Response) -> dict[str, Any]:
 
 def _failure_detail(response: httpx.Response) -> str:
     errors = _json_object(response).get("errors") if response.status_code == 422 else None
-    form_fields = {"anime_id", "format", "name", "media_info", "torrent", "screenshot", "resolution", "rip_type", "collection_type", "languages", "subtitles"}
+    form_fields = {"anime_id", "format", "name", "media_info", "torrent", "screenshot", "resolution", "rip_type", "collection_type", *AUDIO_NAMES, *SUBTITLE_NAMES}
     rejected = sorted(form_fields.intersection(cast(dict[str, object], errors))) if isinstance(errors, dict) else []
     fields = f", fields: {', '.join(rejected)}" if rejected else ""
     return f"HTTP {response.status_code}{fields}"
 
 
-def _form_options(form: Tag) -> dict[str, dict[str, str]]:
+def _parse_form(form: Tag, token: str) -> AnimeZUploadForm:
+    controls: dict[str, str] = {}
     options: dict[str, dict[str, str]] = {}
-    for select in form.select("select[name]"):
-        name = select.get("name")
-        if isinstance(name, str):
-            choices = {
+    for control in form.select("select[name]:not([disabled]), input[name]:not([disabled])"):
+        name = str(control["name"])
+        key = name.removesuffix("[]")
+        controls[key] = name
+        if control.name == "select":
+            options[key] = {
                 value: option.get_text(strip=True)
-                for option in select.select("option[value]:not([disabled])")
+                for option in control.select("option[value]:not([disabled])")
                 if isinstance(value := option.get("value"), str) and value.strip()
             }
-            if choices:
-                options[name.removesuffix("[]")] = choices
-    return options
+    return AnimeZUploadForm(token, options, controls)
+
+
+def _editor_fields(editor: AnimeZUploadForm, upload: AnimeZUploadForm) -> AnimeZUploadForm:
+    # Retain only missing publication choices. An empty editor control may load
+    # via JavaScript and still determines the name and available wire values.
+    controls = dict(editor.controls)
+    options = dict(editor.options)
+    for aliases in (AUDIO_NAMES, SUBTITLE_NAMES, ("format",), ("resolution",), ("rip_type",), ("collection_type",)):
+        if not any(key in editor.controls for key in aliases):
+            controls.update({key: upload.controls[key] for key in aliases if key in upload.controls})
+            options.update({key: upload.options[key] for key in aliases if key in upload.options})
+    return AnimeZUploadForm(editor.token, options, controls)
+
+
+def _control(form: AnimeZUploadForm, names: tuple[str, ...]) -> str:
+    return next((name for name in names if name in form.controls or name in form.options), names[0])
+
+
+def _workflow(job: Path, meta: Meta, state: str, torrent_id: int | None = None) -> None:
+    """Reserve the job before the first POST. A crash must leave a non-retryable state."""
+    path = job / "animez-workflow.json"
+    status = meta.tracker_status.setdefault("ANIMEZ", {})
+    if state == "draft_attempted":
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump({"workflow_state": state}, stream)
+        except FileExistsError:
+            status.setdefault("workflow_state", "draft_uncertain")
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                previous = json.loads(path.read_text(encoding="utf-8"))
+                status["workflow_state"] = previous["workflow_state"]
+                if previous.get("torrent_id"):
+                    status["torrent_id"] = previous["torrent_id"]
+            raise AnimeZUploadError("AnimeZ has a previous write for this job. Reconcile it before retrying") from None
+    status["workflow_state"] = state
+    if torrent_id is not None:
+        status["torrent_id"] = torrent_id
+    if state != "draft_attempted":
+        with NamedTemporaryFile("w", dir=job, encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({"workflow_state": state, "torrent_id": torrent_id}, stream)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    webui_events.tracker_result("ANIMEZ", "pending", workflow_state=state, torrent_id=torrent_id)
 
 
 class AnimeZ:
@@ -152,7 +207,7 @@ class AnimeZ:
             meta = page.select_one('meta[name="csrf-token"]')
             token = (hidden.get("value") if hidden else None) or (meta.get("content") if meta else None)
             if isinstance(token, str) and token.strip():
-                return AnimeZUploadForm(token.strip(), _form_options(form))
+                return _parse_form(form, token.strip())
         raise AnimeZUploadError("AnimeZ did not return the expected upload form and CSRF token")
 
     async def _edit_form(self, torrent_id: int, previous: AnimeZUploadForm) -> AnimeZUploadForm:
@@ -169,9 +224,11 @@ class AnimeZ:
             if isinstance(action, str) and _site_path(action).rstrip("/") == target:
                 hidden = form.select_one('input[name="_token"]')
                 token = hidden.get("value") if hidden else None
-                return AnimeZUploadForm(token.strip() if isinstance(token, str) and token.strip() else previous.token, previous.options | _form_options(form))
-        # Some member views render the editor controls in JavaScript.
-        return previous
+                if isinstance(token, str) and token.strip() and not form.select_one('input[type="password"]'):
+                    parsed = _parse_form(form, token.strip())
+                    if set(parsed.controls).intersection((*AUDIO_NAMES, *SUBTITLE_NAMES, "resolution", "rip_type", "collection_type", "is_draft")):
+                        return _editor_fields(parsed, previous)
+        raise AnimeZUploadError("AnimeZ did not return an authenticated editor for this draft", torrent_id)
 
     async def search(self, title: str) -> dict[str, Any]:
         try:
@@ -204,7 +261,7 @@ class AnimeZ:
             raise AnimeZUploadError(f"AnimeZ did not confirm a draft ({_failure_detail(response)}). Check drafts before retrying")
         return int(match[1])
 
-    async def _attach_screenshots(self, torrent_id: int, token: str, screenshots: list[tuple[str, bytes, str]]) -> None:
+    async def _attach_screenshots(self, torrent_id: int, token: str, screenshots: list[tuple[str, bytes, str]]) -> tuple[str, ...]:
         url = f"{ORIGIN}/torrents/{torrent_id}"
         headers = {
             "Accept": "application/json",
@@ -213,7 +270,7 @@ class AnimeZ:
             "X-Requested-With": "XMLHttpRequest",
             "X-CSRF-Token": token,
         }
-        attached: set[str] = set()
+        attached: list[str] = []
         for screenshot in screenshots:
             try:
                 response = await self.session.post(f"{url}/screenshots", files={"screenshot": screenshot}, headers=headers, follow_redirects=False)
@@ -228,10 +285,11 @@ class AnimeZ:
                 or not isinstance(image_id, (str, int))
                 or isinstance(image_id, bool)
                 or not str(image_id).strip()
-                or str(image_id) in attached
+                or str(image_id).strip() in attached
             ):
                 raise AnimeZUploadError(f"AnimeZ did not confirm a distinct screenshot attachment ({_failure_detail(response)})", torrent_id)
-            attached.add(str(image_id))
+            attached.append(str(image_id).strip())
+        return tuple(attached)
 
     async def _publish(self, torrent_id: int, data: dict[str, str | list[str]]) -> None:
         url = f"{ORIGIN}/torrents/{torrent_id}"
@@ -262,7 +320,7 @@ class AnimeZ:
                             raise AnimeZUploadError("AnimeZ published the release but the downloaded torrent exceeds 16 MiB", torrent_id)
                         file.write(chunk)
 
-            info_hash = verify_candidate(candidate, path)
+            info_hash = await asyncio.to_thread(verify_candidate, candidate, path)
             path.replace(output)
             return AnimeZUpload(torrent_id, output, info_hash)
         except httpx.RequestError, OSError, ValueError:
@@ -282,26 +340,30 @@ class AnimeZ:
         meta: Meta | None = None,
         form: AnimeZUploadForm | None = None,
         resolve_fields: Callable[[AnimeZUploadForm], Awaitable[AnimeZFormValues]] | None = None,
-        always_resolve_fields: bool = False,
+        review: AnimeZReleaseReview | None = None,
     ) -> AnimeZUpload:
         """Submit a reviewed job once and save its verified site torrent."""
-        if not all(value.strip() for value in (fields.resolution, fields.rip_type, fields.collection_type)):
+        if resolve_fields is None and not all(value.strip() for value in (fields.resolution, fields.rip_type, fields.collection_type)):
             raise ValueError("Supply the AnimeZ form values for resolution, rip type and collection")
-        if not fields.languages or any(type(value) is not int or value < 1 for value in (*fields.languages, *fields.subtitles)):
+        if (not fields.languages and resolve_fields is None) or any(type(value) is not int or value < 1 for value in (*fields.languages, *fields.subtitles)):
             raise ValueError("Supply the AnimeZ form IDs for audio and subtitle languages")
 
         job = job.resolve(strict=True)
-        review = prepare(job, **selection, meta=meta)
+        # Reuse the validated review, checking file stamps again after any form prompts.
+        current = await asyncio.to_thread(prepare, job, **selection, meta=meta, previous=review)
+        if review is not None and current is not review:
+            raise AnimeZUploadError("AnimeZ release files changed. Review and confirm the release again")
+        review = current
         base = job / review["base"]
         output = job / "[ANIMEZ].torrent"
         if base.resolve() == output.resolve():
             raise ValueError("Select a base torrent distinct from the finalized AnimeZ torrent")
-        torrent = make_candidate(base, announce)
+        torrent = await asyncio.to_thread(make_candidate, base, announce)
         screenshots: list[tuple[str, bytes, str]] = []
         for name in review["screenshots"]:
             path = job / "screenshots" / name
             content_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-            screenshots.append((name, path.read_bytes(), content_type))
+            screenshots.append((name, await asyncio.to_thread(path.read_bytes), content_type))
         media_info = (job / review["media_info"]).read_text(encoding="utf-8-sig")
 
         form = form or await self.upload_form()
@@ -313,16 +375,28 @@ class AnimeZ:
             "format": fields.format_value or selection["format_name"],
             "media_info": media_info,
         }
-        torrent_id = await self._create_draft(draft, torrent)
+        workflow_meta = meta if meta is not None else Meta()
+
+        def mark(state: str, torrent_id: int | None = None) -> None:
+            _workflow(job, workflow_meta, state, torrent_id)
+
+        mark("draft_attempted")
+        try:
+            torrent_id = await self._create_draft(draft, torrent)
+        except AnimeZUploadError:
+            mark("draft_uncertain")
+            raise
+        mark("draft_created", torrent_id)
+        editor = await self._edit_form(torrent_id, form)
+        token = editor.token
         if resolve_fields is not None:
-            editor = await self._edit_form(torrent_id, form)
-            token = editor.token
-            if editor.options != form.options or always_resolve_fields:
-                try:
-                    fields = await resolve_fields(editor)
-                except AnimeZUploadError as error:
-                    raise AnimeZUploadError(str(error), torrent_id) from None
-        await self._attach_screenshots(torrent_id, token, screenshots)
+            try:
+                fields = await resolve_fields(editor)
+            except AnimeZUploadError as error:
+                raise AnimeZUploadError(str(error), torrent_id) from None
+        if not fields.languages or not all((fields.resolution, fields.rip_type, fields.collection_type)):
+            raise AnimeZUploadError("AnimeZ editor is missing required publication fields", torrent_id)
+        attached = await self._attach_screenshots(torrent_id, token, screenshots)
 
         publish: dict[str, str | list[str]] = {
             **draft,
@@ -342,8 +416,16 @@ class AnimeZ:
             publish["episode_start"] = str(fields.episode_start)
         if fields.episode_end is not None:
             publish["episode_end"] = str(fields.episode_end)
+        # Most drafts retain images server-side. Echo IDs only under an advertised editor control.
+        image_key = editor.controls.get(_control(editor, IMAGE_NAMES))
+        if image_key:
+            publish[image_key] = list(attached)
+        mark("publish_uncertain", torrent_id)
         await self._publish(torrent_id, publish)
-        return await self._download(torrent_id, torrent, output)
+        mark("published_pending_download", torrent_id)
+        result = await self._download(torrent_id, torrent, output)
+        mark("finalized_verified", torrent_id)
+        return AnimeZUpload(result.torrent_id, result.torrent, result.info_hash, attached)
 
 
 def _number(value: object) -> int:
@@ -357,13 +439,7 @@ def _number(value: object) -> int:
 def _record(item: dict[str, Any], meta: Meta) -> AnimeZRecord | None:
     ids = item.get("external_ids")
     external = cast(dict[str, Any], ids) if isinstance(ids, dict) else {}
-    mal_id = _number(
-        external.get("mal")
-        or external.get("mal_id")
-        or external.get("myanimelist")
-        or item.get("mal_id")
-        or item.get("myanimelist_id")
-    )
+    mal_id = _number(external.get("mal") or external.get("mal_id") or external.get("myanimelist") or item.get("mal_id") or item.get("myanimelist_id"))
     anime_id = _number(item.get("id"))
     main_title = str(item.get("title_anidb") or item.get("anidb_title") or item.get("anidb_main_title") or "").strip()
     title = str(item.get("title_romaji") or item.get("title") or main_title).strip()
@@ -411,16 +487,12 @@ def _episode_coverage(meta: Meta) -> str:
         path = Path(filename)
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
-        match = re.search(r"S(\d+)E(\d+)(?![\dE-])", path.stem, re.I)
-        if match:
-            seasons.add(int(match[1]))
-            number = int(match[2])
-        else:
-            match = re.search(r"\s-\s(\d+)(?:v\d+)?(?=\s|[\[\(._]|$)", path.stem, re.I)
-            if not match:
-                return ""
-            number = int(match[1])
-        if number in numbers:
+        kind, season, number = classify_video(path.name)
+        if kind != "episodes":
+            continue
+        if season is not None:
+            seasons.add(season)
+        if number is None or number in numbers:
             return ""
         numbers.add(number)
     if len(seasons) > 1 or len(numbers) < 2 or max(numbers) - min(numbers) + 1 != len(numbers):
@@ -441,8 +513,12 @@ def _resolved_coverage(meta: Meta, format_name: str) -> str:
     return _episode_coverage(meta)
 
 
+def _title_key(meta: Meta, record: AnimeZRecord) -> str:
+    return f"animez.title.{meta.mal_id}.{record.id}.{record.anidb_id}"
+
+
 def _main_title(meta: Meta, record: AnimeZRecord) -> str:
-    title = _answer(meta, "animez.title")
+    title = meta.answers.get("animez.title") or meta.manual_answers.get(_title_key(meta, record))
     return title.strip() if isinstance(title, str) and title.strip() else record.main_title
 
 
@@ -506,7 +582,7 @@ def _best_effort_title(
         name += f" ({year})"
     tags: list[str] = []
     with suppress(OSError, ValueError):
-        tags = _media_tags(meta, _report_path(meta), [], require_report=False)
+        tags = media_tags(meta, _report_path(meta), [], require_report=False)
     if group:
         name += f" [{group}]"
     name += "".join(f" [{tag}]" for tag in tags)
@@ -568,7 +644,7 @@ def _format_preview_title(
 
 
 def _local_title(meta: Meta) -> str:
-    answered = _answer(meta, "animez.title")
+    answered = meta.answers.get("animez.title")
     base = answered.strip() if isinstance(answered, str) and answered.strip() else (meta.title or meta.original_title or meta.name or "").strip()
     if not base:
         return ""
@@ -598,6 +674,8 @@ def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str) 
         complete |= record.episode_count == 1 and not meta.tv_pack and (not coverage or bool(re.fullmatch(r"E?0*1", coverage, re.I)))
     return {
         "anime_id": record.id,
+        "anidb_id": record.anidb_id,
+        "episode_count": record.episode_count,
         "mal_id": meta.mal_id,
         "title": title,
         "year": record.year,
@@ -611,9 +689,13 @@ def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str) 
 
 
 async def _select_wire(meta: Meta, key: str, label: str, suggested: str, options: dict[str, str]) -> str:
-    if suggested:
-        if not options:
-            return suggested
+    explicit = _answer(meta, key)
+    if explicit is not None:
+        value = str(explicit).strip()
+        if not value or (options and value not in options):
+            raise AnimeZUploadError(f"AnimeZ needs a valid {label} from the current form")
+        return value
+    if suggested and options:
         candidates = [value for value, title in options.items() if _normalized(suggested) in {_normalized(value), _normalized(title)}]
         if len(candidates) == 1:
             return candidates[0]
@@ -639,31 +721,31 @@ async def _language_ids(
     subtitle: bool,
     defer_if_missing_options: bool = False,
 ) -> tuple[tuple[int, ...], bool]:
-    name = "subtitles" if subtitle else "languages"
+    key = "animez.subtitles" if subtitle else "animez.languages"
     label = "subtitle languages" if subtitle else "audio languages"
-    options = form.options.get(name) or (form.options.get("subtitle_languages") if subtitle else form.options.get("audio_languages")) or {}
-    codes = {code: value for value, title in options.items() if _number(value) > 0 and (code := language_code(title))}
-    if not codes:
-        codes = LANGUAGE_IDS
+    name = _control(form, SUBTITLE_NAMES if subtitle else AUDIO_NAMES)
+    options = {value: title for value, title in form.options.get(name, {}).items() if _number(value) > 0}
+    codes: dict[str, list[int]] = {}
+    for value, title in options.items():
+        if code := language_code(title):
+            codes.setdefault(code, []).append(int(value))
     source = meta.subtitle_languages if subtitle else meta.audio_languages
     strings = [source] if isinstance(source, str) else source or []
     languages = [word.strip() for item in strings for word in item.split(",") if word.strip()]
     if subtitle and meta.hardcoded_subs and meta.hardcoded_subs_language:
         languages.append(meta.hardcoded_subs_language)
-    if subtitle and not languages and source is not None and not meta.hardcoded_subs:
-        return (), False
-    ids = [codes.get(language_code(value) or "") for value in languages]
-    if ids and all(ids):
-        return tuple(dict.fromkeys(_number(value) for value in ids)), False
-    if subtitle and defer_if_missing_options and not options:
-        return (), True
-    options = {value: title for value, title in options.items() if _number(value) > 0}
-    if not options:
-        options = {"2": "Afar", "45": "English", "80": "Japanese"}
+    if _answer(meta, key) is None:
+        if subtitle and not languages and source is not None and not meta.hardcoded_subs:
+            return (), False
+        matches = [codes.get(language_code(value) or "", []) for value in languages]
+        if matches and all(len(ids) == 1 for ids in matches):
+            return tuple(dict.fromkeys(ids[0] for ids in matches)), False
+        if defer_if_missing_options and not options:
+            return (), True
     answer = await ask(
         meta,
         Question(
-            "animez.subtitles" if subtitle else "animez.languages",
+            key,
             "list",
             f"Enter the AnimeZ IDs for {label}, comma separated",
             hint="Detected: " + ", ".join(languages) + ". Known IDs: " + ", ".join(f"{title}={value}" for value, title in options.items())[:240],
@@ -674,7 +756,7 @@ async def _language_ids(
     if not isinstance(answer, list):
         raise AnimeZUploadError(f"AnimeZ needs confirmed {label} before upload")
     values = cast(list[str], answer)
-    if (not values and not subtitle) or any(_number(value) <= 0 for value in values):
+    if (not values and not subtitle) or any(_number(value) <= 0 or (options and value not in options) for value in values):
         raise AnimeZUploadError(f"AnimeZ needs valid {label} before upload")
     return tuple(dict.fromkeys(_number(value) for value in values)), False
 
@@ -702,6 +784,7 @@ class AnimeZTracker:
     source_flag = "ANIMEZ"
     supported_categories = ("TV", "MOVIE")
     supports_screenshots = True
+    local_screenshot_attachments = True
     banned_groups: tuple[str, ...] = ()
 
     def __init__(self, config: dict[str, Any]) -> None:
@@ -709,6 +792,8 @@ class AnimeZTracker:
         self.settings: dict[str, Any] = config.get("TRACKERS", {}).get(self.tracker, {})
         self.cookie_validator = CookieValidator(config)
         self._preview_prompted = False
+        self._prompt_result: _PreviewResolution | None = None
+        self._prompt_meta: Meta | None = None
 
     def _session(self, cookies: CookieJar) -> httpx.AsyncClient:
         return httpx.AsyncClient(cookies=cookies, timeout=60)
@@ -727,7 +812,7 @@ class AnimeZTracker:
         return True
 
     async def _catalog(self, client: AnimeZ, meta: Meta) -> tuple[list[AnimeZRecord], dict[str, Any]]:
-        answered = _answer(meta, "animez.title")
+        answered = meta.answers.get("animez.title")
         candidates = (meta.title, meta.original_title, answered if isinstance(answered, str) else "")
         queries = dict.fromkeys(title.strip() for title in candidates if title and title.strip())
         for query in queries:
@@ -743,44 +828,63 @@ class AnimeZTracker:
         async with self._session(await self._member_cookies(meta)) as session:
             client = AnimeZ(session)
             records, payload = await self._catalog(client, meta)
-            if len(records) == 1 and _normalized(records[0].title) != _normalized(meta.title):
-                preferred = await client.search(records[0].title)
-                if isinstance(preferred.get("torrents"), list):
-                    payload = preferred
-        rows = payload.get("torrents")
-        if not isinstance(rows, list):
-            raise AnimeZUploadError("AnimeZ search did not return a torrent list")
+            known = _number(_answer(meta, "animez.entry") or meta.animez_review.get("anime_id"))
+            if known:
+                records = [record for record in records if record.id == known]
+                if not records:
+                    raise AnimeZUploadError("AnimeZ catalog entry changed. Review the release again")
+            checked = [asdict(record) for record in records]
+            if meta.animez_review and meta.animez_review.get("catalog") not in checked:
+                raise AnimeZUploadError("AnimeZ catalog changed. Review and confirm the release again")
+            status = meta.tracker_status.setdefault(self.tracker, {})
+            if status.get("checked_catalog") and any(record not in status["checked_catalog"] for record in checked):
+                raise AnimeZUploadError("AnimeZ catalog changed since the duplicate check")
+            status["checked_catalog"] = checked
+            rows = payload.get("torrents")
+            if not isinstance(rows, list):
+                raise AnimeZUploadError("AnimeZ search did not return a torrent list")
+            rows = list(rows)
+            for title in dict.fromkeys(record.title for record in records if _normalized(record.title) != _normalized(meta.title)):
+                preferred = (await client.search(title)).get("torrents")
+                if not isinstance(preferred, list):
+                    raise AnimeZUploadError("AnimeZ preferred title search did not return a torrent list")
+                rows.extend(preferred)
         matches = {record.id for record in records}
-        results: list[DupeEntry] = []
-        for item in cast(list[Any], rows):
+        results: dict[int, DupeEntry] = {}
+        for index, item in enumerate(rows):
             if not isinstance(item, dict):
                 raise AnimeZUploadError("AnimeZ search returned an invalid torrent entry")
             row = cast(dict[str, Any], item)
             anime = row.get("anime")
             anime_id = _number(row.get("anime_id") or (cast(dict[str, Any], anime).get("id") if isinstance(anime, dict) else None))
-            name = row.get("name") or row.get("title")
             if anime_id and anime_id not in matches:
                 continue
+            name = row.get("name") or row.get("title")
             if not isinstance(name, str) or not name.strip():
                 raise AnimeZUploadError("AnimeZ search returned a torrent without a name")
             torrent_id = _number(row.get("id"))
-            results.append(
-                {
-                    "name": name,
-                    "id": torrent_id or None,
-                    "size": _number(row.get("file_size") or row.get("size")),
-                    "link": f"{self.torrent_url}{torrent_id}" if torrent_id else None,
-                }
-            )
-        return results
+            key = torrent_id or -index - 1
+            entry = evidence({**row, "anime_id": anime_id or None})
+            entry.update(id=torrent_id or None, size=_number(row.get("file_size") or row.get("size")), link=f"{self.torrent_url}{torrent_id}" if torrent_id else None)
+            if key in results:
+                entry = cast(DupeEntry, {**entry, **{k: v for k, v in results[key].items() if v is not None and v != ""}})
+            results[key] = entry
+        return list(results.values())
 
-    async def _lookup_anidb_main_title(self, meta: Meta, record: AnimeZRecord) -> str:
-        return await resolve_anidb_main_title(
+    async def _lookup_anidb_main_title(self, meta: Meta, record: AnimeZRecord) -> tuple[int, str]:
+        return await resolve_anidb_identity(
             mal_id=meta.mal_id,
             anidb_id=record.anidb_id,
             base_dir=meta.base_dir or "",
             config=self.config,
         )
+
+    @staticmethod
+    def _exact_entry(meta: Meta, records: list[AnimeZRecord]) -> AnimeZRecord | None:
+        raw = _answer(meta, "animez.entry")
+        if raw is None:
+            return records[0] if len(records) == 1 else None
+        return next((item for item in records if item.id == _number(raw)), None)
 
     async def _ask_entry(self, meta: Meta, records: list[AnimeZRecord]) -> AnimeZRecord | None:
         choices = {str(item.id): f"{item.title} ({item.year}, {item.format_name}) #{item.id}" for item in records}
@@ -804,7 +908,7 @@ class AnimeZTracker:
         value = await ask(
             meta,
             Question(
-                "animez.title",
+                _title_key(meta, record),
                 "text",
                 "Confirm the exact AniDB main title for AnimeZ",
                 title="AnimeZ AniDB main title",
@@ -870,32 +974,46 @@ class AnimeZTracker:
                 note=f"{error}. Confirm the AnimeZ catalog match and AniDB main title before upload.",
             )
 
-        if len(records) == 1:
-            record = records[0]
-        else:
-            known_id = _number(_answer(meta, "animez.entry"))
-            matched = next((item for item in records if item.id == known_id), None)
-            if matched is None:
-                if allow_prompt and is_interactive(meta):
-                    check_prompt_allowed()
-                    self._preview_prompted = True
-                    matched = await self._ask_entry(meta, records)
-                if matched is None:
-                    sample = records[0]
-                    provisional, _ = self._provisional_for_record(meta, sample, _main_title(meta, sample) or sample.title, _resolved_coverage(meta, sample.format_name))
-                    return _PreviewResolution(
-                        name=provisional,
-                        confirmed=False,
-                        note="Multiple AnimeZ catalog entries matched; select the entry before upload.",
-                        record=sample,
-                        needs_prompt=is_interactive(meta) and not allow_prompt,
-                    )
-            record = matched
+        identity = await self._resolve_identity(meta, records, allow_prompt=allow_prompt)
+        if isinstance(identity, _PreviewResolution):
+            return identity
+        record, selection = identity
+        try:
+            review = await asyncio.to_thread(
+                prepare, Path(meta.base_dir) / "tmp" / meta.uuid, **selection, meta=meta, preview=True, previous=cast(AnimeZReleaseReview, meta.animez_review)
+            )
+        except (OSError, ValueError) as error:
+            formatted, _ = self._provisional_for_record(meta, record, selection["title"], selection.get("episodes") or "")
+            return _PreviewResolution(name=formatted, confirmed=False, note=str(error), record=record)
+        review["catalog"] = asdict(record)
+        meta.animez_review = dict(review)
+        return _PreviewResolution(name=review["name"], confirmed=True, record=record, collection=review["collection"])
 
+    async def _resolve_identity(self, meta: Meta, records: list[AnimeZRecord], *, allow_prompt: bool) -> tuple[AnimeZRecord, AnimeZSelection] | _PreviewResolution:
+        record = self._exact_entry(meta, records)
+        if record is None:
+            if allow_prompt and is_interactive(meta):
+                check_prompt_allowed()
+                self._preview_prompted = True
+                record = await self._ask_entry(meta, records)
+            if record is None:
+                sample = records[0]
+                provisional, _ = self._provisional_for_record(meta, sample, _main_title(meta, sample) or sample.title, _resolved_coverage(meta, sample.format_name))
+                return _PreviewResolution(
+                    name=provisional,
+                    confirmed=False,
+                    note="Select the exact matching AnimeZ catalog entry before upload.",
+                    record=sample,
+                    needs_prompt=is_interactive(meta) and not allow_prompt,
+                )
+
+        catalog_record = record
         coverage = _resolved_coverage(meta, record.format_name)
         title = _main_title(meta, record)
         if not title:
-            title = await self._lookup_anidb_main_title(meta, record)
+            aid, resolved_title = await self._lookup_anidb_main_title(meta, record)
+            record = replace(record, anidb_id=aid)
+            title = _main_title(meta, record) or resolved_title
         if not title:
             provisional, _ = self._provisional_for_record(meta, record, record.title, coverage)
             if allow_prompt and is_interactive(meta):
@@ -930,45 +1048,35 @@ class AnimeZTracker:
                     needs_prompt=is_interactive(meta) and not allow_prompt,
                 )
 
-        formatted, collection, error = _format_preview_title(
-            meta,
-            title=title,
-            year=record.year,
-            format_name=record.format_name,
-            episodes=selection.get("episodes"),
-            airing=record.airing,
-            complete=selection.get("complete", False),
-            specials=selection.get("specials", False),
-            extras=selection.get("extras", False),
-        )
-        if error:
-            logger.debug(f"ANIMEZ: preview title check fell back to provisional title: {error}", extra={"markup": False})
-            return _PreviewResolution(
-                name=formatted,
-                confirmed=False,
-                note=f"{error}.",
-                record=record,
-            )
-        return _PreviewResolution(name=formatted, confirmed=True, record=record, collection=collection)
+        return catalog_record, selection
 
     async def get_name(self, meta: Meta) -> str | None:
+        if meta.animez_review and meta.tracker_status.get(self.tracker, {}).get("checked_catalog") and not meta.debug:
+            return str(meta.animez_review["name"])
         try:
             resolution = await self._resolve_preview(meta, allow_prompt=is_interactive(meta))
         except PromptBlockedError:
             resolution = await self._resolve_preview(meta, allow_prompt=False)
+        if self._preview_prompted:
+            self._prompt_result = resolution
+            self._prompt_meta = meta
         if not resolution.name:
             return None
         return resolution.name if resolution.confirmed else f"{PROVISIONAL_PREFIX}{resolution.name}"
 
     async def get_payload_preview(self, meta: Meta) -> payload_preview.TrackerPreview:
-        resolution = await self._resolve_preview(meta, allow_prompt=False)
-        if resolution.needs_prompt and not self._preview_prompted:
+        resolution = self._prompt_result if self._prompt_meta is meta and self._prompt_result else await self._resolve_preview(meta, allow_prompt=False)
+        self._prompt_result = None
+        self._prompt_meta = None
+        self._preview_prompted = False
+        if resolution.needs_prompt:
             check_prompt_allowed()
         data: dict[str, Any] = {}
         deferred: dict[str, str] = {}
         if resolution.confirmed:
             preview_name: str | None = resolution.name
             data["name"] = resolution.name
+            data["manual_checks"] = meta.animez_review["manual_checks"]
         else:
             preview_name = f"{PROVISIONAL_PREFIX}{resolution.name}" if resolution.name else None
             if resolution.name:
@@ -983,10 +1091,10 @@ class AnimeZTracker:
             data["collection"] = resolution.collection
         data.update(
             {
-                "resolution": meta.resolution,
-                "rip_type": _rip_type(meta),
-                "audio": meta.audio_languages,
-                "subtitles": meta.subtitle_languages,
+                "resolution": _answer(meta, "animez.resolution") or meta.resolution,
+                "rip_type": _answer(meta, "animez.rip_type") or _rip_type(meta),
+                "audio": _answer(meta, "animez.languages") or meta.audio_languages,
+                "subtitles": _answer(meta, "animez.subtitles") if _answer(meta, "animez.subtitles") is not None else meta.subtitle_languages,
             }
         )
         return payload_preview.describe(
@@ -1010,99 +1118,103 @@ class AnimeZTracker:
 
     async def _selection(self, client: AnimeZ, meta: Meta) -> AnimeZSelection:
         records, _ = await self._catalog(client, meta)
-        if len(records) == 1:
-            record = records[0]
-        else:
-            chosen = await self._ask_entry(meta, records)
-            if chosen is None:
-                raise AnimeZUploadError("Select the matching AnimeZ catalog entry before uploading")
-            record = chosen
-        coverage = _resolved_coverage(meta, record.format_name)
-        title = _main_title(meta, record)
-        if not title:
-            title = await self._lookup_anidb_main_title(meta, record)
-        if not title:
-            provisional, _ = self._provisional_for_record(meta, record, record.title, coverage)
-            title = await self._ask_title(meta, record, provisional)
-            if not title:
-                raise AnimeZUploadError("AnimeZ requires the AniDB main title before uploading")
-        selection = _selection_for(meta, record, title, coverage)
-        if record.format_name != "MOVIE" and not coverage and not selection.get("complete"):
-            value = await self._ask_episodes(meta, record)
-            if not value:
-                raise AnimeZUploadError("AnimeZ needs the release's episode coverage")
-            selection = _selection_for(meta, record, title, value)
-        return selection
+        previous = meta.animez_review
+        checked = meta.tracker_status.get(self.tracker, {}).get("checked_catalog")
+        if checked:
+            records = [record for record in records if asdict(record) in checked]
+            if not records:
+                raise AnimeZUploadError("AnimeZ catalog changed since the duplicate check. Review and confirm again")
+        if previous:
+            record = next((item for item in records if asdict(item) == previous.get("catalog")), None)
+            known = _answer(meta, "animez.entry")
+            if record is None or (known is not None and _number(known) != record.id):
+                raise AnimeZUploadError("AnimeZ catalog changed. Review and confirm the release again")
+            coverage = _resolved_coverage(meta, record.format_name)
+            # The catalog can omit AniDB. Preserve the ARM identity bound at confirmation.
+            if not record.anidb_id:
+                record = replace(record, anidb_id=previous["selection"]["anidb_id"])
+            title = _main_title(meta, record) or previous["selection"]["title"]
+            selection = _selection_for(meta, record, title, coverage)
+            if selection != previous["selection"]:
+                raise AnimeZUploadError("AnimeZ selection changed. Review and confirm the release again")
+            return selection
+        identity = await self._resolve_identity(meta, records, allow_prompt=True)
+        if isinstance(identity, _PreviewResolution):
+            raise AnimeZUploadError(identity.note)
+        return identity[1]
 
     async def _capture_screenshots(self, video: Path, meta: Meta, count: int) -> None:
-        from src.takescreens import TakeScreens
+        from src.takescreens import TakeScreensManager
 
-        await TakeScreens(self.config).screenshots(
-            str(video),
-            video.name,
-            meta.uuid,
-            meta.base_dir,
-            meta,
+        # A top-up must preserve the registered groups even on a mixed job or --retake.
+        capture_meta = meta.copy()
+        capture_meta.trackers = [self.tracker]
+        capture_meta.retake = False
+        await TakeScreensManager(self.config).screenshots(
+            path=str(video),
+            filename=video.name,
+            folder_id=meta.uuid,
+            base_dir=meta.base_dir,
+            meta=capture_meta,
             num_screens=count,
             force_screenshots=True,
             cleanup_after_capture=False,
             capture_group="main",
         )
 
-    async def _ensure_screenshots(self, job: Path, meta: Meta) -> None:
+    async def _review(self, job: Path, meta: Meta, selection: AnimeZSelection) -> AnimeZReleaseReview:
         try:
-            _screens(job, meta)
-            return
-        except ValueError as error:
-            if "six distinct" not in str(error).lower():
+            return await asyncio.to_thread(prepare, job, **selection, meta=meta, previous=cast(AnimeZReleaseReview, meta.animez_review))
+        except MissingScreenshotsError as error:
+            if meta.is_disc or (video := _video_source(meta)) is None:
                 raise
-        if meta.is_disc:
-            return
-        video = _video_source(meta)
-        if video is None:
-            return
-        from src import screenshot_manifest
-
-        existing = len(screenshot_manifest.files(job.parent.parent, job.name, "main"))
-        missing = max(1, 6 - existing)
-        logger.info(f"ANIMEZ: Capturing {missing} additional full-size screenshot(s) to meet AnimeZ's 6-screenshot minimum.")
-        await self._capture_screenshots(video, meta, missing)
+            logger.info(f"ANIMEZ: Capturing {error.missing} additional full-size screenshot(s).")
+            (job / "screenshots").mkdir(parents=True, exist_ok=True)
+            await self._capture_screenshots(video, meta, error.missing)
+        return await asyncio.to_thread(prepare, job, **selection, meta=meta)
 
     async def _fields(
         self,
         meta: Meta,
-        selection: AnimeZSelection,
+        review: AnimeZReleaseReview,
         form: AnimeZUploadForm,
         *,
-        defer_missing_subtitles: bool = False,
-    ) -> tuple[AnimeZFormValues, bool]:
-        collection = "complete" if selection.get("complete") or selection["format_name"] == "MOVIE" else "batch" if meta.tv_pack else "single"
-        resolution = await _select_wire(meta, "animez.resolution", "resolution", meta.resolution, form.options.get("resolution", {}))
-        rip = await _select_wire(meta, "animez.rip_type", "rip type", _rip_type(meta), form.options.get("rip_type", {}))
-        collection_value = await _select_wire(meta, "animez.collection", "collection type", collection, form.options.get("collection_type", {}))
-        format_value = await _select_wire(meta, "animez.format", "format", selection["format_name"], form.options.get("format", {}))
+        defer_missing_options: bool = False,
+    ) -> AnimeZFormValues:
+        collection = review["collection"].lower()
+
+        async def field_value(key: str, label: str, suggested: str, control: str) -> str:
+            options = form.options.get(control, {})
+            if defer_missing_options and not options and _answer(meta, key) is None:
+                return ""
+            return await _select_wire(meta, key, label, suggested, options)
+
+        resolution = await field_value("animez.resolution", "resolution", meta.resolution, "resolution")
+        rip = await field_value("animez.rip_type", "rip type", _rip_type(meta), "rip_type")
+        collection_value = await field_value("animez.collection", "collection type", collection, "collection_type")
+        collection_label = form.options.get("collection_type", {}).get(collection_value, collection_value)
+        if _normalized(collection_label) in {"complete", "single", "batch"} and _normalized(collection_label) != collection:
+            raise AnimeZUploadError("The AnimeZ collection field conflicts with the reviewed coverage")
+        format_value = await _select_wire(meta, "animez.format", "format", review["format"], form.options.get("format", {}))
         notes = meta.description_override or meta.description_inline
         group = (meta.tag or "").removeprefix("-").strip()
         description = "\n\n".join(text for text in (notes, f"Release group: {group}" if group else "") if text)
-        coverage = re.fullmatch(r"E?(\d+)(?:-E?(\d+))?", selection.get("episodes") or "", re.I)
-        languages, _ = await _language_ids(meta, form, subtitle=False)
-        subtitles, subtitles_deferred = await _language_ids(meta, form, subtitle=True, defer_if_missing_options=defer_missing_subtitles)
-        return (
-            AnimeZFormValues(
-                resolution=resolution,
-                rip_type=rip,
-                collection_type=collection_value,
-                languages=languages,
-                subtitles=subtitles,
-                description=description,
-                anonymous=bool(meta.anon or self.settings.get("anon", False)),
-                episode_start=int(coverage[1]) if coverage else None,
-                episode_end=int(coverage[2]) if coverage and coverage[2] else None,
-                format_value=format_value,
-                languages_key="audio_languages[]" if "audio_languages" in form.options and "languages" not in form.options else "languages[]",
-                subtitles_key="subtitle_languages[]" if "subtitle_languages" in form.options and "subtitles" not in form.options else "subtitles[]",
-            ),
-            subtitles_deferred,
+        coverage = re.fullmatch(r"E?(\d+)(?:-E?(\d+))?", review["episodes"] or "", re.I)
+        languages, _ = await _language_ids(meta, form, subtitle=False, defer_if_missing_options=defer_missing_options)
+        subtitles, _ = await _language_ids(meta, form, subtitle=True, defer_if_missing_options=defer_missing_options)
+        return AnimeZFormValues(
+            resolution=resolution,
+            rip_type=rip,
+            collection_type=collection_value,
+            languages=languages,
+            subtitles=subtitles,
+            description=description,
+            anonymous=bool(meta.anon or self.settings.get("anon", False)),
+            episode_start=int(coverage[1]) if coverage else None,
+            episode_end=int(coverage[2]) if coverage and coverage[2] else None,
+            format_value=format_value,
+            languages_key=form.controls.get(_control(form, AUDIO_NAMES), "languages[]"),
+            subtitles_key=form.controls.get(_control(form, SUBTITLE_NAMES), "subtitles[]"),
         )
 
     async def upload(self, meta: Meta) -> bool:
@@ -1122,14 +1234,28 @@ class AnimeZTracker:
             async with self._session(await self._member_cookies(meta)) as session:
                 client = AnimeZ(session)
                 selection = await self._selection(client, meta)
-                await self._ensure_screenshots(job, meta)
-                prepare(job, **selection, meta=meta)
+                review = await self._review(job, meta, selection)
+                if meta.animez_review and review["name"] != meta.animez_review["name"]:
+                    raise AnimeZUploadError("AnimeZ release name changed. Review and confirm the release again")
+                if review["unresolved"]:
+                    checks = " ".join(review["unresolved"])
+                    if not is_interactive(meta) or not await ask(
+                        meta,
+                        Question(
+                            "animez.eligibility",
+                            "confirm",
+                            f"AnimeZ eligibility checks: {checks} Have you verified these requirements?",
+                            tracker=self.tracker,
+                            remember=False,
+                            default=False,
+                        ),
+                    ):
+                        raise AnimeZUploadError(f"AnimeZ requires eligibility review. {checks}")
                 form = await client.upload_form()
-                fields, subtitles_deferred = await self._fields(meta, selection, form, defer_missing_subtitles=True)
+                fields = await self._fields(meta, review, form, defer_missing_options=True)
 
                 async def resolve_editor_fields(editor: AnimeZUploadForm) -> AnimeZFormValues:
-                    resolved, _ = await self._fields(meta, selection, editor, defer_missing_subtitles=False)
-                    return resolved
+                    return await self._fields(meta, review, editor)
 
                 result = await client.upload(
                     job,
@@ -1139,7 +1265,7 @@ class AnimeZTracker:
                     meta=meta,
                     form=form,
                     resolve_fields=resolve_editor_fields,
-                    always_resolve_fields=subtitles_deferred,
+                    review=review,
                 )
         except AnimeZUploadError as error:
             if error.torrent_id is not None:
@@ -1156,5 +1282,11 @@ class AnimeZTracker:
             status["status_message"] = "Check the AnimeZ release details and the job's torrent, screenshots, and MediaInfo"
             return False
 
-        status.update(torrent_id=result.torrent_id, status_message=f"AnimeZ published and verified {self.torrent_url}{result.torrent_id}")
+        status.update(
+            torrent_id=result.torrent_id,
+            status_message=f"AnimeZ published and verified {self.torrent_url}{result.torrent_id}. Seeding unconfirmed.",
+            client_status="not_attempted",
+            screenshot_ids=list(result.screenshot_ids),
+            seeding_status="unconfirmed",
+        )
         return True

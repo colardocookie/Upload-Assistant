@@ -1854,7 +1854,7 @@ class QbittorrentClientMixin:
 
                             if status_code == 2:
                                 has_working_tracker = True
-                                logger.debug(f"[green]Tracker working: {url[:15]} - {status_text}")
+                                logger.debug(f"[green]Tracker working: {_tracker_hostname(url)} - {status_text}")
                             else:
                                 display_tracker.get("msg", "")
 
@@ -2201,6 +2201,13 @@ class QbittorrentClientMixin:
                 await access.session.aclose()
 
 
+def _tracker_hostname(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or "(unknown host)"
+    except ValueError:
+        return "(invalid host)"
+
+
 _cached_tracker_url_patterns: dict[str, list[str]] | None = None
 
 
@@ -2223,7 +2230,7 @@ async def match_tracker_url(tracker_urls: list[str], meta: Meta) -> None:
             for pattern in patterns:
                 if pattern in tracker:
                     found_ids.add(tracker_id.upper())
-                    logger.debug(f"[bold cyan]Matched {tracker_id.upper()} in tracker URL: {Redaction.redact_private_info(tracker)}")
+                    logger.debug(f"[bold cyan]Matched {tracker_id.upper()} on tracker host: {_tracker_hostname(tracker)}")
                     if tracker_id.upper() == "PASSTHEPOPCORN" and "passthepopcorn.me" in tracker and tracker.startswith("http://"):
                         logger.info("[red]Found PASSTHEPOPCORN announce URL using plaintext HTTP.\n")
                         logger.info(

@@ -6,8 +6,8 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
-from urllib.parse import urlsplit
+from typing import Any, NotRequired, TypedDict, cast
+from urllib.parse import parse_qs, urlsplit
 
 import bencodepy
 from PIL import Image
@@ -22,6 +22,46 @@ FORMATS = ("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC")
 RESOLUTIONS = ("2160p", "1080p", "720p", "576p", "480p")
 MAX_TORRENT = 16 * 1024 * 1024
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".ogg", ".ogm"}
+
+
+class AnimeZSelection(TypedDict):
+    anime_id: int
+    mal_id: int
+    title: str
+    year: int
+    format_name: str
+    anidb_id: NotRequired[int]
+    episode_count: NotRequired[int]
+    episodes: NotRequired[str | None]
+    complete: NotRequired[bool]
+    airing: NotRequired[str | None]
+    specials: NotRequired[bool]
+    extras: NotRequired[bool]
+
+
+class AnimeZReleaseReview(TypedDict):
+    """Serializable review shared by offline preparation, confirmation and submission."""
+
+    selection: AnimeZSelection
+    anime_id: int
+    mal_id: int
+    name: str
+    format: str
+    collection: str
+    episodes: str | None
+    manual_checks: list[str]
+    unresolved: list[str]
+    resolution: str
+    ua_source: str
+    ua_type: str
+    audio: list[str] | str | None
+    subtitles: list[str] | str | None
+    media_info: str
+    base: str
+    files: dict[str, list[str]]
+    screenshots: list[str]
+    catalog: NotRequired[dict[str, Any]]
+    input_stamp: NotRequired[str]
 
 
 def _read_torrent(path: Path) -> dict[bytes, Any]:
@@ -69,8 +109,14 @@ def animez_announce(url: str) -> bool:
     try:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
+        parts = parsed.path.strip("/").split("/")
+        query = parse_qs(parsed.query)
+        personal = (len(parts) == 2 and "announce" in parts and all(part and part not in {".", ".."} for part in parts) and parts[0] != parts[1]) or (
+            parts == ["announce"] and any(query.get(key) for key in ("passkey", "key", "token", "torrent_pass"))
+        )
         return (
-            not re.search(r"[\s\\]", url)
+            personal
+            and not re.search(r"[\s\\]", url)
             and parsed.scheme == "https"
             and (host == "animez.to" or host.endswith(".animez.to"))
             and parsed.username is None
@@ -84,9 +130,6 @@ def animez_announce(url: str) -> bool:
 def make_candidate(base: Path, announce: str) -> bytes:
     if not animez_announce(announce):
         raise ValueError("Expected a personal HTTPS AnimeZ announce")
-    url = urlsplit(announce)
-    if url.path.rstrip("/") in {"", "/announce"} and not url.query:
-        raise ValueError("Expected a personal HTTPS AnimeZ announce")
     info = _read_torrent(base)[b"info"]
     info.pop(b"source", None)
     info.pop(b"entropy", None)
@@ -97,29 +140,35 @@ def make_candidate(base: Path, announce: str) -> bytes:
 
 
 def verify(base: Path, published: Path, *, source: str | None = None, expected_hash: str | None = None) -> str:
-    return _verify_payload(_read_torrent(base)[b"info"], published, source=source, expected_hash=expected_hash)
+    original = _read_torrent(base)
+    announce = original.get(b"announce")
+    expected = announce if isinstance(announce, bytes) and animez_announce(announce.decode("ascii", errors="replace")) else None
+    return _verify_payload(original[b"info"], published, source=source, expected_hash=expected_hash, expected_announce=expected)
 
 
 def verify_candidate(candidate: bytes, published: Path) -> str:
     """Compare with the submitted bytes and require the site's entropy field."""
-    return _verify_payload(_decode_torrent(candidate)[b"info"], published, require_entropy=True)
+    submitted = _decode_torrent(candidate)
+    return _verify_payload(submitted[b"info"], published, expected_announce=submitted[b"announce"])
 
 
-def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str | None = None, expected_hash: str | None = None, require_entropy: bool = False) -> str:
+def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str | None = None, expected_hash: str | None = None, expected_announce: bytes | None = None) -> str:
     final = _read_torrent(published)
     info = final[b"info"]
     try:
         announce = cast(bytes, final[b"announce"])
-        if not animez_announce(announce.decode("ascii")):
+        if not animez_announce(announce.decode("ascii")) or (expected_announce is not None and announce != expected_announce):
             raise ValueError
         if final.get(b"announce-list", [[announce]]) != [[announce]] or any(key in final for key in (b"url-list", b"httpseeds", b"nodes")):
             raise ValueError
     except KeyError, AttributeError, ValueError:
         raise ValueError("Expected a single HTTPS AnimeZ announce") from None
-    if not isinstance(info.get(b"source"), bytes) or not info[b"source"].strip() or (source is not None and info[b"source"] != source.encode()):
+    tag = info.get(b"source")
+    if not isinstance(tag, bytes) or not tag.strip() or (tag != source.encode() if source is not None else tag.lower() not in {b"animez", b"animez.to"}):
         raise ValueError("Missing or unexpected AnimeZ source tag")
-    if require_entropy and b"entropy" not in info:
-        raise ValueError("Missing the finalized AnimeZ entropy field")
+    entropy = info.get(b"entropy")
+    if not ((type(entropy) is int and entropy > 0) or (isinstance(entropy, bytes) and entropy.strip())):
+        raise ValueError("Missing or invalid finalized AnimeZ entropy field")
     for key in original.keys() | info.keys():
         if key not in {b"source", b"entropy"} and original.get(key) != info.get(key):
             raise ValueError("Published torrent does not match the selected payload")
@@ -130,7 +179,7 @@ def _verify_payload(original: dict[bytes, Any], published: Path, *, source: str 
 
 
 def _validate_screen(path: Path, directory: Path, meta: Meta) -> bytes:
-    if path.resolve().parent != directory or path.stat().st_size >= 20_000_000:
+    if path.is_symlink() or path.resolve().parent != directory or path.stat().st_size >= 20_000_000:
         raise ValueError("Invalid screenshot location or file size")
     with Image.open(path) as image:
         if image.format not in {"JPEG", "PNG"} or image.size != (meta.video_width, meta.video_height):
@@ -153,18 +202,19 @@ def _pack_episode_screens(job: Path) -> list[Path]:
     interleaved: list[Path] = []
     max_depth = max(len(paths) for paths in ordered)
     for slot in range(max_depth):
-        for paths in ordered:
-            if slot < len(paths):
-                interleaved.append(paths[slot])
+        interleaved.extend(paths[slot] for paths in ordered if slot < len(paths))
     return interleaved
 
 
-def _screens(job: Path, meta: Meta) -> list[str]:
-    directory = (job / "screenshots").resolve(strict=True)
+def select_screenshots(job: Path, meta: Meta) -> list[str]:
+    directory = (job / "screenshots").resolve()
     selected: list[str] = []
     seen: set[bytes] = set()
     for path in screenshot_manifest.files(job.parent.parent, job.name, "main"):
-        digest = _validate_screen(path, directory, meta)
+        try:
+            digest = _validate_screen(path, directory, meta)
+        except OSError, ValueError, Image.DecompressionBombError:
+            continue
         if digest not in seen:
             selected.append(path.name)
             seen.add(digest)
@@ -174,15 +224,13 @@ def _screens(job: Path, meta: Meta) -> list[str]:
         for path in _pack_episode_screens(job):
             try:
                 digest = _validate_screen(path, directory, meta)
-            except (OSError, ValueError):
+            except OSError, ValueError, Image.DecompressionBombError:
                 continue
             if digest not in seen:
                 selected.append(path.name)
                 seen.add(digest)
             if len(selected) == 6:
                 break
-    if len(selected) < 6:
-        raise ValueError("Need six distinct full-size main screenshots")
     return selected
 
 
@@ -248,7 +296,7 @@ def _mediainfo_sections_from_meta(meta: Meta) -> list[tuple[str, dict[str, str]]
     return sections
 
 
-def _media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_report: bool = True) -> list[str]:
+def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_report: bool = True) -> list[str]:
     if report is not None and (require_report or report.is_file()):
         sections = parse_mediainfo_text(report.read_text(encoding="utf-8-sig"))
     else:
@@ -330,6 +378,7 @@ class AnimeZTitle:
     coverage: str | None
     expected_files: int
     checks: list[str]
+    unresolved: list[str]
 
 
 def review_title(
@@ -347,10 +396,11 @@ def review_title(
     require_report: bool = True,
 ) -> AnimeZTitle:
     """Build the same title for the app preview and for submission."""
-    checks = [
+    reminders = [
         "Verify the AniDB main title, one catalog entry, duplicate status and upload rights.",
         "Review credits, adult flag, screenshots, full MediaInfo and seeding requirements.",
     ]
+    checks: list[str] = []
     group = (meta.tag or "").removeprefix("-").strip().strip("[]")
     name = title.strip().removesuffix(f" [{group}]")
     has_year = bool(re.search(r"\([12]\d{3}\)", name))
@@ -388,7 +438,7 @@ def review_title(
                 season_match = re.fullmatch(r"S?(\d+)", str(meta.season).strip(), re.I)
                 if season_match and int(season_match[1]) != 1:
                     name += f" (Season {int(season_match[1]):02d})"
-            checks.append("Verify all episodes in the season, cour or entire entry, or all available episodes for an ongoing catch-up.")
+            reminders.append("Verify all episodes in the season, cour or entire entry, or all available episodes for an ongoing catch-up.")
         else:
             coverage = f"{start:02d}"
             if complete:
@@ -405,14 +455,92 @@ def review_title(
     if extras:
         if meta.type != "REMUX" or format_name == "MOVIE":
             raise ValueError("Extras require a remux in this video-only workflow")
+        checks.append("Confirm the remux extras are eligible for this entry.")
         name += " + Extras"
     if not has_year:
         name += f" ({year})"
-    tags = _media_tags(meta, report, checks, require_report=require_report)
+    tags = media_tags(meta, report, checks, require_report=require_report)
     if group:
         name += f" [{group}]"
     name += "".join(f" [{tag}]" for tag in tags)
-    return AnimeZTitle(name, collection, coverage, expected_files, checks)
+    return AnimeZTitle(name, collection, coverage, expected_files, reminders + checks, checks)
+
+
+def classify_video(filename: str) -> tuple[str, int | None, int | None]:
+    """Classify a relative path consistently for pack inference and torrent review."""
+    if re.search(r"(?:^|[\W_])(?:specials?|S00E\d+|SP\d+)(?=$|[\W_])", filename, re.I):
+        return "specials", None, None
+    if re.search(r"(?:^|[\W_])(?:extras?|bonus|NCOP\d*|NCED\d*|creditless|trailers?)(?=$|[\W_])", filename, re.I):
+        return "extras", None, None
+    match = re.search(r"(?:S(\d+)E|\s-\s|^(?=\d+$))(\d{1,6})(?:v\d+)?(?=$|[\s\[(_\.])", Path(filename).stem, re.I)
+    return "episodes", int(match[1]) if match and match[1] else None, int(match[2]) if match else None
+
+
+def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {"episodes": [], "specials": [], "extras": []}
+    numbers: list[int] = []
+    seasons: set[int] = set()
+    for item in info.get(b"files", [{b"path": [info[b"name"]]}]):
+        filename = "/".join(part.decode() for part in item[b"path"])
+        kind, season, number = classify_video(filename)
+        groups[kind].append(filename)
+        if number is not None:
+            numbers.append(number)
+        if season is not None:
+            seasons.add(season)
+    if bool(groups["specials"]) != specials or bool(groups["extras"]) != extras:
+        raise ValueError("The declared specials or extras do not match the torrent files")
+    if len(groups["episodes"]) != review.expected_files:
+        raise ValueError(f"Episode coverage conflicts with the torrent: found {len(groups['episodes'])} regular videos for {review.expected_files} expected")
+    if review.coverage:
+        start, *ends = map(int, review.coverage.split("-"))
+        end = ends[0] if ends else start
+        if len(seasons) > 1 or len(set(numbers)) != len(numbers) or any(n < start or n > end for n in numbers):
+            raise ValueError("The torrent episode numbers conflict with the claimed coverage")
+        if ends and len(numbers) != review.expected_files:
+            review.unresolved.append("Confirm the episode numbers of files without unambiguous episode labels.")
+    return groups
+
+
+class MissingScreenshotsError(ValueError):
+    def __init__(self, missing: int) -> None:
+        super().__init__("Need six distinct full-size screenshots")
+        self.missing = missing
+
+
+def _input_stamp(job: Path, meta: Meta, torrent: Path, report: Path) -> str:
+    """Invalidate reusable local checks whenever relevant metadata or artifacts change."""
+    attributes = (
+        "category",
+        "resolution",
+        "type",
+        "source",
+        "season",
+        "episode",
+        "tv_pack",
+        "tag",
+        "video_width",
+        "video_height",
+        "video_codec",
+        "video_encode",
+        "bit_depth",
+        "hdr",
+        "audio_languages",
+        "subtitle_languages",
+        "hardcoded_subs",
+        "hardcoded_subs_language",
+        "original_language",
+    )
+    inputs = {key: getattr(meta, key) for key in attributes}
+    paths = [torrent, report, job / "screenshot_manifest.json", *screenshot_manifest.files(job.parent.parent, job.name)]
+    stamps = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        stamps.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    return hashlib.sha256(json.dumps([inputs, stamps], default=str).encode()).hexdigest()
 
 
 def prepare(
@@ -429,9 +557,13 @@ def prepare(
     specials: bool = False,
     extras: bool = False,
     meta: Meta | None = None,
-) -> dict[str, Any]:
+    anidb_id: int = 0,
+    episode_count: int = 0,
+    preview: bool = False,
+    previous: AnimeZReleaseReview | None = None,
+) -> AnimeZReleaseReview:
     """Review one explicitly selected AnimeZ record against a UA job."""
-    job = job.resolve(strict=True)
+    job = job.resolve(strict=not preview)
     if job.parent.name != "tmp":
         raise ValueError("Select a release directory under tmp")
     if meta is None:
@@ -443,9 +575,32 @@ def prepare(
         raise ValueError("Confirm the AnimeZ record and its matching MAL ID")
     if not title.strip() or not 1000 <= year <= 9999 or format_name not in FORMATS or meta.resolution not in RESOLUTIONS:
         raise ValueError("Check the title, year, anime format and progressive resolution")
-    if not meta.audio_languages or not meta.video_width or not meta.video_height:
+    if not preview and (not meta.audio_languages or not meta.video_width or not meta.video_height):
         raise ValueError("Missing audio languages or video dimensions")
     report = job / "MEDIAINFO_CLEANPATH.txt"
+    manifest = TorrentManifest(job.parent.parent, job.name)
+    torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
+    if torrent is None:
+        if manifest.path.exists():
+            raise ValueError("No usable base torrent in release manifest")
+        torrent = job / "BASE.torrent"
+    selection: AnimeZSelection = {
+        "episode_count": episode_count,
+        "anime_id": anime_id,
+        "mal_id": mal_id,
+        "anidb_id": anidb_id,
+        "title": title,
+        "year": year,
+        "format_name": format_name,
+        "episodes": episodes,
+        "complete": complete,
+        "airing": airing,
+        "specials": specials,
+        "extras": extras,
+    }
+    stamp = _input_stamp(job, meta, torrent, report) if report.is_file() and torrent.is_file() else ""
+    if previous and stamp and previous.get("input_stamp") == stamp and previous["selection"] == selection and (preview or len(previous["screenshots"]) >= 6):
+        return previous
     review = review_title(
         meta,
         report,
@@ -457,45 +612,51 @@ def prepare(
         airing=airing,
         specials=specials,
         extras=extras,
+        require_report=not preview or report.is_file(),
     )
-    checks = review.checks
-    manifest = TorrentManifest(job.parent.parent, job.name)
-    torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
-    if torrent is None:
-        if manifest.path.exists():
-            raise ValueError("No usable base torrent in release manifest")
-        torrent = job / "BASE.torrent"
-    info = _read_torrent(torrent)[b"info"]
-    files = [entry[b"path"][-1] for entry in info[b"files"]] if b"files" in info else [info[b"name"]]
-    if format_name == "MOVIE" and len(files) != 1:
-        raise ValueError("A movie upload must contain only the movie")
-    if review.collection == "Single" and len(files) > 1 and not extras:
-        raise ValueError("Single requires one episode")
-    if len(files) != review.expected_files and not (extras or specials):
-        checks.append(f"Verify coverage manually. Found {len(files)} video files for {review.expected_files} expected episodes.")
-    if len(files) == 1 and b"files" in info:
-        checks.append("Confirm the single-file folder carries essential information.")
-    extensions = {Path(file.decode()).suffix.lower() for file in files}
-    if extensions & {".ogg", ".ogm"}:
-        checks.append("Verify no better version exists for this OGG/OGM release.")
-    if len(extensions) > 1:
-        checks.append("Confirm an exception permits mixed containers.")
+    if complete and format_name != "MOVIE" and ((review.coverage and int(review.coverage.split("-")[0]) != 1) or (episode_count and review.expected_files != episode_count)):
+        raise ValueError("Complete requires the entire catalog episode range starting at episode 1")
+    if episode_count and airing == "finished" and review.coverage and int(review.coverage.split("-")[-1]) > episode_count:
+        raise ValueError("The episode range exceeds the finished AnimeZ catalog entry")
+    checks = review.unresolved
+    if format_name in {"SPECIAL", "MUSIC"}:
+        checks.append("Confirm that this special content is eligible under the selected catalog entry.")
+    if meta.tv_pack and airing != "finished":
+        checks.append("Confirm the pack includes all available episodes and respects release ownership.")
+    files: dict[str, list[str]] = {}
+    if not preview or torrent.is_file():
+        info = _read_torrent(torrent)[b"info"]
+        files = _classify_files(info, review, specials, extras)
+        if len(files["episodes"]) == 1 and b"files" in info and not specials and not extras:
+            checks.append("Confirm the single-file folder carries essential information.")
+        extensions = {Path(name).suffix.lower() for group in files.values() for name in group}
+        if extensions & {".ogg", ".ogm"}:
+            checks.append("Verify no better version exists for this OGG/OGM release.")
+        if len(extensions) > 1:
+            checks.append("Confirm an exception permits mixed containers.")
+    screenshots = select_screenshots(job, meta)
+    if not preview and len(screenshots) < 6:
+        raise MissingScreenshotsError(6 - len(screenshots))
     return {
+        "selection": selection,
+        "input_stamp": stamp,
+        "files": files,
+        "unresolved": checks,
         "anime_id": anime_id,
         "mal_id": mal_id,
         "name": review.name,
         "format": format_name,
         "collection": review.collection,
         "episodes": review.coverage,
-        "manual_checks": checks,
+        "manual_checks": list(dict.fromkeys(review.checks + checks)),
         "resolution": meta.resolution,
         "ua_source": meta.source,
         "ua_type": meta.type,
         "audio": meta.audio_languages,
-        "subtitles": meta.subtitle_languages or None,
+        "subtitles": meta.subtitle_languages,
         "media_info": report.name,
         "base": torrent.relative_to(job).as_posix(),
-        "screenshots": _screens(job, meta),
+        "screenshots": screenshots,
     }
 
 
