@@ -28,6 +28,12 @@ The review counts regular videos separately from recognized specials and extras.
 
 Disc structures, printed media, audiobooks and entries without matching MAL metadata are outside this tool's scope. The local 16 MiB torrent limit is a tool limit. The managed base torrent is a comparison reference and may contain a placeholder announce. **Do not upload or seed the UA base.**
 
+## Source and description
+
+AnimeZ staff confirmed that a Blu-ray encode uses **BDRip**, even when UA lists the source as BluRay. A remux keeps **BluRay Remux**. AnimeZ reserves **BluRay** for original media with both `BDMV` and `CERTIFICATE` directories at the top level. If a saved rip type selects that disc option, clear the answer before uploading a video file.
+
+AnimeZ descriptions use plain text. UA keeps the visible release notes and group credit, removes BBCode formatting and embedded images, and uploads screenshots separately. For a link to appear in the notes, include the URL as visible text. A saved WebUI edit takes precedence over inline notes. Clearing the notes leaves the group credit in place.
+
 ## Manual checks before submitting
 
 - Check duplicates and group/resolution ownership on AnimeZ. For ongoing shows, confirm sequence, consent or transfer, and any applicable three-week lapse from episode availability. Finale exclusivity ends one week after the finale with finished status confirmed by AniDB or MAL.

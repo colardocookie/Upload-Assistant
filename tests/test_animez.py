@@ -25,6 +25,7 @@ from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_ca
 from src.cogs.redaction import Redaction, redact_announces
 from src.console import current_release_log_path, logger
 from src.cookie_auth import CookieValidator
+from src.description_review import save_review
 from src.dupe_checking import DupeChecker
 from src.exceptions import TrackerRuleError
 from src.manualpackage import _stage_share, _write_archive
@@ -372,7 +373,8 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     (job / "[ANIMEZ].torrent").write_bytes(b"previously saved")
     async with httpx.AsyncClient(transport=transport, follow_redirects=True) as session:
         session.cookies.set("animez_test_session", "mock-member", domain="animez.to")
-        result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, replace(UPLOAD_FIELDS, languages=(80, 45)), announce=TEST_ANNOUNCE)
+        fields = replace(UPLOAD_FIELDS, languages=(80, 45), description="[b]Notes[/b][br][url=https://example.org]Credits[/url] [Group]")
+        result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, fields, announce=TEST_ANNOUNCE)
     assert [(request.method, request.url.path) for request in requests] == [
         ("GET", "/upload"),
         ("POST", "/torrents"),
@@ -396,6 +398,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     assert publish["_method"] == ["PATCH"]
     assert publish["is_draft"] == ["0"]
     assert publish["collection_type"] == ["single"]
+    assert publish["description"] == ["Notes\nCredits [Group]"]
     assert "file_ids[]" not in publish and "image_ids[]" not in publish
     assert requests[-1].headers["Cookie"] == "animez_test_session=mock-member"
     assert result.torrent_id == 73
@@ -600,6 +603,82 @@ async def test_native_animez_dispatcher(
     else:
         assert output.read_bytes() == downloaded
         assert requests[-1].url.path == "/torrents/73/download"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("release", "source", "expected"),
+    [
+        ("ENCODE", "BluRay", "BDRip"),
+        ("ENCODE", "Ultra HD Blu-ray", "BDRip"),
+        ("ENCODE", "BD", "BDRip"),
+        ("ENCODE", "DVD", "DVDRip"),
+        ("REMUX", "BluRay", "BluRay Remux"),
+        ("REMUX", "NTSC DVD", "DVD Remux"),
+        ("WEBRIP", "Web", "WEBRip"),
+    ],
+)
+async def test_animez_rip_type_preview(native_job: Meta, native_tracker: AnimeZTracker, release: str, source: str, expected: str):
+    native_job.debug = True
+    native_job.type, native_job.source = release, source
+    preview = await native_tracker.get_payload_preview(native_job)
+    rip = preview.find("rip_type")
+    assert rip and rip.value == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_id", [None, "7", "8"])
+async def test_animez_bluray_encode(native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any, saved_id: str | None):
+    _, requests, replies, _ = animez_transport
+    native_job.type, native_job.source = "ENCODE", "BluRay"
+    native_job.name = "Example 1080p BluRay x265-Group"
+    if saved_id:
+        native_job.manual_answers["animez.rip_type"] = saved_id
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    options = '<option value="7">BluRay</option><option value="8">BDRip</option>'
+    fields = EDITOR_FIELDS.replace('<option value="WEB-DL">WEB-DL</option>', options)
+    replies["/upload"] = httpx.Response(200, text=f'<form action="/torrents"><input name="_token" value="token"><input type="file" name="torrent">{fields}</form>')
+    # Option 8 means BDRip on the first form but BluRay in the editor.
+    editor = fields.replace('value="8"', 'value="19"').replace('value="7"', 'value="8"')
+    replies["/torrents/73/edit"] = httpx.Response(200, text=f'<form method="post" action="/torrents/73"><input name="_token" value="edit">{editor}{SUBTITLE_FIELDS}</form>')
+    if saved_id:
+        assert not await native_tracker.upload(native_job)
+        assert "BDRip" in native_job.tracker_status["ANIMEZ"]["status_message"]
+        assert [request.url.path for request in requests if request.method == "POST"] == ([] if saved_id == "7" else ["/torrents"])
+    else:
+        assert await native_tracker.upload(native_job)
+        assert parse_qs(requests[-2].content.decode())["rip_type"] == ["19"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("release", "disc"), [("DISC", ""), ("ENCODE", "BDMV")])
+async def test_animez_does_not_upload_disc_structures(native_job: Meta, native_tracker: AnimeZTracker, animez_transport: Any, release: str, disc: str):
+    native_job.type, native_job.is_disc, native_job.source = release, disc, "BluRay"
+    assert not await native_tracker.upload(native_job)
+    assert not animez_transport[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["inline", "override", "saved", "cleared"])
+async def test_animez_plain_description(job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any, origin: str):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    notes = (
+        "[center][B][color=#abcdef]Notes [1080p][/color][/B][/center]\r\n"
+        "[list][*]Japanese audio[*][i]English[/i] subtitles[/list]"
+        "[url=https://example.org/full][img=250]https://example.org/thumb[/img][/url]"
+    )
+    native_job.description_inline = notes if origin == "inline" else "Earlier notes"
+    if origin == "override":
+        native_job.description_override = notes
+    if origin in {"saved", "cleared"}:
+        save_review(job, notes if origin == "saved" else "")
+    assert await native_tracker.upload(native_job)
+    publish = parse_qs(requests[-2].content.decode())
+    expected = "Release group: Group" if origin == "cleared" else "Notes [1080p]\n\n- Japanese audio\n- English subtitles\n\nRelease group: Group"
+    assert publish["description"] == [expected]
+    assert publish["name"] == ["Example - 00 (2026) [Group]"]
+    assert native_job.description_inline == (notes if origin == "inline" else "Earlier notes")
 
 
 @pytest.mark.asyncio

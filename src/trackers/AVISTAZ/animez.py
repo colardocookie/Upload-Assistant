@@ -20,6 +20,7 @@ from src import language_names, payload_preview, webui_events
 from src.anidb_titles import resolve_anidb_identity
 from src.console import PromptBlockedError, check_prompt_allowed, logger
 from src.cookie_auth import CookieValidator
+from src.description_review import load_review
 from src.dupe_checking import DupeEntry
 from src.exceptions import TrackerRuleError
 from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer
@@ -49,7 +50,7 @@ PROVISIONAL_PREFIX = "[Provisional] "
 AUDIO_NAMES = ("languages", "audio_languages", "audio_language_ids")
 SUBTITLE_NAMES = ("subtitles", "subtitle_languages", "subtitle_language_ids")
 IMAGE_NAMES = ("screenshot_ids", "screenshots", "image_ids")
-VIDEO_RIPS = {"WEBDL": "WEB-DL", "WEBRIP": "WEBRip", "HDTV": "HDTV", "SDTV": "SDTV", "DVDRIP": "DVDRip"}
+VIDEO_RIPS = {"WEBDL": "WEB-DL", "WEBRIP": "WEBRip", "HDTV": "HDTV", "SDTV": "SDTV", "DVDRIP": "DVDRip", "BDRIP": "BDRip"}
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,10 @@ def _validate_form_values(review: AnimeZReleaseReview, fields: AnimeZFormValues,
     selected_format = {"tvseries": "tv", "tvshow": "tv", "film": "movie"}.get(selected_format, selected_format)
     if selected_format != _normalized(review["format"]):
         raise AnimeZUploadError("The AnimeZ format conflicts with the reviewed catalog entry", torrent_id)
+    # The adapter accepts video files only. A saved option ID can still point to the original-disc choice.
+    rip = form.options.get("rip_type", {}).get(fields.rip_type, fields.rip_type)
+    if _normalized(rip) == "bluray":
+        raise AnimeZUploadError("AnimeZ reserves BluRay for original discs with BDMV and CERTIFICATE directories. Choose BDRip for Blu-ray encodes.", torrent_id)
     collection = form.options.get("collection_type", {}).get(fields.collection_type, fields.collection_type)
     if collection and (torrent_id is not None or form.options.get("collection_type")) and _normalized(collection) != _normalized(review["collection"]):
         raise AnimeZUploadError("The AnimeZ collection field conflicts with the reviewed coverage", torrent_id)
@@ -475,7 +480,7 @@ class AnimeZ:
             "collection_type": fields.collection_type,
             fields.languages_key: [str(value) for value in fields.languages],
             fields.subtitles_key: [str(value) for value in fields.subtitles],
-            "description": fields.description,
+            "description": _plain_description(fields.description),
             "is_anonymous": "1" if fields.anonymous else "0",
         }
         if fields.episode_start is not None:
@@ -526,6 +531,8 @@ def _normalized(value: str) -> str:
 
 
 def _rip_type(meta: Meta) -> str:
+    if meta.is_disc:
+        return ""
     release = _normalized(meta.type or "").upper()
     source = _normalized(meta.source or "")
     if release in VIDEO_RIPS:
@@ -533,12 +540,41 @@ def _rip_type(meta: Meta) -> str:
     if release == "REMUX":
         return "BluRay Remux" if "bluray" in source else "DVD Remux" if "dvd" in source else ""
     if release == "ENCODE":
-        if "brrip" in _normalized(meta.name):
-            return "BRRip"
-        if "bdrip" in _normalized(meta.name):
+        if "bluray" in source or source in {"bd", "bdmv", "bdrip", "br"}:
             return "BDRip"
-        return "BluRay" if "bluray" in source else "DVDRip" if "dvd" in source else ""
+        if "dvd" in source:
+            return "DVDRip"
+        name = _normalized(meta.name)
+        if "brrip" in name:
+            return "BRRip"
+        if "bdrip" in name:
+            return "BDRip"
     return ""
+
+
+def _plain_description(text: str) -> str:
+    """Render release notes for AnimeZ without stripping literal labels such as [Group] or [HEVC]."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # AnimeZ receives screenshots separately. Drop the embeds, including their image URLs.
+    text = re.sub(r"\[(img|image|comparison)(?:[= \t][^\]\n]*)?\].*?\[/\1\]", "\n", text, flags=re.I | re.S)
+    text = re.sub(r"\[/(?:td|th)\]", "  ", text, flags=re.I)
+    text = re.sub(
+        r"\[/?(?:b|i|u|s|strike|sup|sub|color|size|font|url|email|img|image|td|th|c|user|small|big|strong|em)(?:[= \t][^\]\n]*)?\]",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"\[/?(?:br|hr|h[1-6]|center|left|right|align|indent|quote|code|pre|mediainfo|note|spoiler|hide|collapse|expand|box|list|ul|ol|table|tr|youtube|video|comparison)"
+        r"(?:[= \t][^\]\n]*)?/?\]",
+        "\n",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"\[/li\]", "\n", text, flags=re.I)
+    text = re.sub(r"\n?\[(?:\*|li)\][ \t]*", "\n- ", text, flags=re.I)
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _episode_coverage(meta: Meta) -> str:
@@ -898,7 +934,7 @@ class AnimeZTracker:
         return cookies
 
     def get_additional_checks(self, meta: Meta) -> bool:
-        if meta.category not in self.supported_categories or meta.is_disc or meta.resolution not in RESOLUTIONS:
+        if meta.category not in self.supported_categories or meta.is_disc or meta.type == "DISC" or meta.resolution not in RESOLUTIONS:
             raise TrackerRuleError("AnimeZ upload support requires a video release with a supported progressive resolution")
         if meta.mal_id <= 0:
             raise TrackerRuleError("AnimeZ needs a matching MyAnimeList ID; select it during prep or use --mal")
@@ -1303,7 +1339,8 @@ class AnimeZTracker:
         else:
             collection_value = await field_value("animez.collection", "collection type", collection, "collection_type")
         format_value = await _select_wire(meta, "animez.format", "format", review["format"], form.options.get("format", {}))
-        notes = meta.description_override or meta.description_inline
+        saved = load_review(Path(meta.base_dir) / "tmp" / meta.uuid).get("content")
+        notes = saved if isinstance(saved, str) else meta.description_override or meta.description_inline
         group = (meta.tag or "").removeprefix("-").strip()
         description = "\n\n".join(text for text in (notes, f"Release group: {group}" if group else "") if text)
         coverage = re.fullmatch(r"E?(\d+)(?:-E?(\d+))?", review["episodes"] or "", re.I)
