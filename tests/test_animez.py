@@ -881,8 +881,11 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
         ("Example", "0{}.mkv"),
         ("Example 2nd Season", "0{}.mkv"),
         ("Example 2ndSeason", "0{}.mkv"),
+        ("Example S02v2 [1080p]", "0{}.mkv"),
+        ("Example S02 [BD] [1080p] [Group]", "0{}.mkv"),
         ("Example", "Example 2nd Season - 0{}.mkv"),
         ("Example", "Example 2ndSeason - 0{}.mkv"),
+        ("Example", "Example 2nd Season - 0{}v2.mkv"),
         ("Example", "Example 2nd Season E0{}.mkv"),
     ],
 )
@@ -905,6 +908,7 @@ async def test_animez_complete_pack_title_and_form_agree(
     )
     preview = await native_tracker.get_payload_preview(native_job)
     assert preview.name == "Example (2026) [Group]"
+    assert not native_job.animez_review["unresolved"]
     assert await native_tracker.upload(native_job)
     publish = next(req for req in requests if req.url.path == "/torrents/73")
     values = parse_qs(publish.content.decode())
@@ -1155,6 +1159,23 @@ async def test_merge_animez_searches_by_id(native_job, native_tracker, native_ca
     assert [row["id"] for row in results] == [100, 101]
     assert (results[0]["size"], results[0]["res"], results[0]["group"]) == (512, "1080p", "Group")
     assert results[1]["collection"] == "Single"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wider_first", [True, False])
+async def test_matching_torrent_ids_keep_widest_coverage(native_job, native_tracker, native_catalog, monkeypatch, wider_first):
+    from src.slot_rules.trackers.animez import evidence
+
+    native_catalog["animes"][0]["title_romaji"] = "Preferred"
+    narrow = {"id": 100, "anime_id": 42, "name": "Example - 02-03", "episode_start": 2, "episode_end": 3}
+    wider = {**narrow, "name": "Example - Ep01-04 [Group]"}
+    first, second = (wider, narrow) if wider_first else (narrow, wider)
+    native_catalog["torrents"] = [first]
+    monkeypatch.setattr(AnimeZ, "search", AsyncMock(side_effect=[native_catalog, {"animes": [], "torrents": [second]}]))
+    (entry,) = await native_tracker.search_existing(native_job)
+    for row in (entry, evidence(dict(entry))):
+        assert (row["episode_start"], row["episode_end"]) == (1, 4)
+        assert row["coverage_uncertain"]
 
 
 @pytest.mark.asyncio
@@ -1625,8 +1646,12 @@ async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job,
         ({"episode_start": 3, "name": "Example - 03 - 04v2"}, 4),
         ({"episode_start": 3, "name": "Example - 03 through 04"}, 3),
         ({"episode_start": 3, "name": "Example - 03 [Group] + 04"}, 3),
-        ({"episode_start": 3, "name": "Example - 03 + [Ep04]"}, 3),
+        ({"episode_start": 3, "name": "Example - 03 + [Ep04]"}, 4),
         ({"episode_start": 3, "name": "Example - 03 (2026) [Group] [HDR10+] & 04"}, 3),
+        ({"episode_start": 2, "episode_end": 3, "name": "Example - Ep02-04 [Group]"}, 4),
+        ({"episode_start": 2, "episode_end": 3, "name": "Example - Ep02-03 [Group] + [Ep04]"}, 4),
+        ({"episode_start": 2, "episode_end": 3, "name": "Example", "release_name": "Example - Episodes #02-Episode.04v2 [Group]"}, 4),
+        ({"episode_start": 2, "episode_end": 3, "name": "Example - 02-03", "title": "Example - Eps. 02-03 [8-bit] [HDR10+] + [Episode #04]"}, 4),
     ],
 )
 async def test_overlapping_batch_never_publishes_unattended(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, bounds, expected_end):
@@ -1655,10 +1680,15 @@ async def test_overlapping_batch_never_publishes_unattended(job, native_job, nat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", ["[Group] 1080p", "[HDR10+]", "(2026) [Group] [1080p] [Dual Audio] [HDR10] [DV] [HLG]"])
-async def test_unattended_batch_can_publish_when_earlier_range_is_disjoint(job, native_job, native_tracker, native_catalog, animez_transport, suffix):
+@pytest.mark.parametrize(
+    "suffix",
+    ["[Group] 1080p", "[Group] [8-bit]", "[Group] 1080p WEB-DL AAC2.0 H.264", "[HDR10+]", "(2026) [Group] [1080p] [Dual Audio] [HDR10] [DV] [HLG]"],
+)
+async def test_unattended_batch_can_publish_when_earlier_range_is_disjoint(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, suffix):
     _, requests, replies, _ = animez_transport
+    native_job.trackers = ["ANIMEZ"]
     native_job.season, native_job.episode = "S01", "E04-E05"
+    native_job.name = "Example S01E04-E05 1080p WEB-DL-Group"
     native_job.tv_pack = native_job.unattended = True
     pack(job, 4, 5)
     native_catalog["animes"][0].update(status="finished", episode_count=10)
@@ -1667,6 +1697,12 @@ async def test_unattended_batch_can_publish_when_earlier_range_is_disjoint(job, 
     info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
     info.update({b"source": b"ANIMEZ", b"entropy": 17})
     replies["/torrents/73/download"] = httpx.Response(200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": info}))
+    monkeypatch.setitem(trackerstatus.tracker_class_map, "ANIMEZ", Mock(return_value=native_tracker, supported_categories=("TV", "MOVIE")))
+    config = {"DEFAULT": {}, **native_tracker.config}
+    assert await trackerstatus.TrackerStatusManager(config).process_all_trackers(native_job) == 1
+    assert not native_job.tracker_status["ANIMEZ"]["dupe"]
+    native_job.initial_dupes["ANIMEZ"] = []
+    assert await recheck_dupes_after_wait(native_job, config, "ANIMEZ", native_tracker, "scheduled")
     await native_tracker.get_payload_preview(native_job)
     assert await native_tracker.upload(native_job)
     assert native_job.tracker_status["ANIMEZ"]["workflow_state"] == "finalized_verified"
@@ -1696,6 +1732,54 @@ def test_versioned_batch_bounds_are_parsed_without_metadata(separator):
     assert not row.get("coverage_uncertain")
 
 
+@pytest.mark.parametrize("prefix", ["E", "Ep", "Eps", "Episode", "Episodes"])
+@pytest.mark.parametrize("separator", ["", ".", " ", "#", ". #"])
+def test_episode_prefixes_apply_to_both_range_endpoints(prefix, separator):
+    from src.slot_rules.trackers.animez import evidence
+
+    label = f"{prefix}{separator}"
+    name = f"Example - {label}02v2-{label}04v3 [Group]"
+    parsed = evidence({"name": name})
+    assert (parsed["episode_start"], parsed["episode_end"]) == (2, 4)
+    assert not parsed.get("coverage_uncertain")
+    conflicting = evidence({"name": "Example", "title": name, "episode_start": 2, "episode_end": 3})
+    assert conflicting["coverage_uncertain"] and conflicting["episode_end"] == 4
+    assert evidence(dict(conflicting)) == conflicting
+
+
+@pytest.mark.parametrize("name", ["02-03", "Example 02-03", "86 - 02-03", "3-gatsu no Lion - 02-03 [Subs4U]", "Example - 02-03 [Group2] [8-bit]"])
+def test_bare_episode_ranges_exclude_numbers_in_names(name):
+    from src.slot_rules.trackers.animez import evidence
+
+    row = evidence({"name": name})
+    assert (row["episode_start"], row["episode_end"]) == (2, 3)
+    assert not row.get("coverage_uncertain")
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "480p 576p 720p 1080p 2160p 4K",
+        "8-bit 10-bit 12-bit 8bit 10bit Hi10P Hi444PP",
+        "H.264 H.265 H264 H265 x264 x265 AVC HEVC AV1 VC-1 MPEG-2 VP9",
+        "AAC2.0 AAC 2.0 FLAC2.0 FLAC 2.0 FLAC5.1 DDP5.1 DD+5.1 DD5.1 AC3 EAC3",
+        "Opus 2.0 DTS-HD MA 5.1 TrueHD 7.1 2.0 5.1 7.1",
+        "HDR HDR10 HDR10+ DV DoVi HLG",
+        "WEB-DL WEBRip BluRay Blu-Ray BDRip BDMV DVD DVDRip HDTV REMUX",
+        "[A1B2C3D4] [12345678] (2026) [Dual Audio] [English Dubbed] [RAW] [Multi-Sub]",
+        "[8-bit] [Hi444PP] [AV1] [DTS-HD MA 5.1] [AAC2.0] [HDR10+] [Blu-Ray]",
+    ],
+)
+def test_metadata_does_not_hide_episode_continuations(metadata):
+    from src.slot_rules.trackers.animez import evidence
+
+    name = f"Example - 02-03 [Group] {metadata}"
+    row = {"episode_start": 2, "episode_end": 3}
+    assert not evidence({**row, "name": name}).get("coverage_uncertain")
+    for extra in (" + 04", " + [Ep04]", " [Episodes.04-05]", " [04]", " [Group-E04]", " + ?"):
+        assert evidence({**row, "name": name + extra})["coverage_uncertain"], extra
+
+
 @pytest.mark.parametrize("suffix", [" / 04", " & 04", "+04", " 04", " ~ ?", "v2 plus 04", " [~ 04]", "x04", "-04-06", " [Group] [Ep04]", " [1080p] + ?", " (2026) [RAW] / 04"])
 def test_unparsed_episode_continuation_requires_review(native_job, suffix):
     from src.slot_rules.trackers.animez import conflicts
@@ -1717,6 +1801,16 @@ def test_unparsed_episode_continuation_requires_review(native_job, suffix):
         ("Example S1-S2 [Group]", "0{}.mkv"),
         ("Example Season 1 + 2 [1080p]", "0{}.mkv"),
         ("Example S01 & 02 [Group]", "0{}.mkv"),
+        ("Example S01-02v2 [Group]", "0{}.mkv"),
+        ("Example Season 1, 2 [1080p]", "0{}.mkv"),
+        ("Example S01 [Group] + 02", "0{}.mkv"),
+        ("Example S01 [BD] [1080p] to 02v3", "0{}.mkv"),
+        ("Example S01, S02v2", "0{}.mkv"),
+        ("Example S01, 02", "0{}.mkv"),
+        ("Example S01v2 ~ 02v3", "0{}.mkv"),
+        ("Example S02v2", "0{}.mkv"),
+        ("Example [S01] [Group2] + [02]", "0{}.mkv"),
+        ("Example S01to02", "0{}.mkv"),
     ],
 )
 async def test_wrong_season_complete_rejected_before_draft(job, native_job, native_tracker, native_catalog, animez_transport, season, folder, filename):
@@ -1972,8 +2066,20 @@ def test_announce_redaction_handles_url_forms(url, safe, caplog):
     assert render(caplog.records[-1].getMessage()).plain == f"{safe}!"
 
 
-@pytest.mark.parametrize("message", ["src/announce_url.py:17", "src/announce.py:17", "https://docs.example/announce_url.py:17"])
-def test_announce_redaction_preserves_source_paths(message, caplog):
+@pytest.mark.parametrize("path", ["announce/synthetic_marker", "synthetic_marker/announce", "synthetic_marker/announce.php", "prefix/synthetic_marker/announce.php?x=1"])
+@pytest.mark.parametrize("wrapper", ["{}", "GET {} HTTP/1.1", "'{}'", '"{}"', "({})", "path={}", "|{}|", "*{}*", "`{}`", ",{},", ";{};", "[red]{}[bold]![/bold][/red]"])
+def test_standalone_announce_paths_are_redacted(path, wrapper, caplog):
+    message = wrapper.format(f"/{path}")
+    expected = wrapper.format("/[REDACTED]")
+    logger.info("%s", message)
+    assert redact_announces(message) == Redaction.redact_value(message) == caplog.records[-1].getMessage() == expected
+    assert render(caplog.records[-1].getMessage()).plain == render(expected).plain
+
+
+@pytest.mark.parametrize("prefix", ["src/", "/src/", "https://docs.example/", "https://docs.example/src/"])
+@pytest.mark.parametrize("suffix", ["_url.py:17", ".py:17", ".js", ".ts", ".md", ".txt", ".json", ".html", ".php.js", ".php_url", "_url", "ment", "[0]"])
+def test_announce_redaction_preserves_source_paths(prefix, suffix, caplog):
+    message = f"{prefix}announce{suffix}"
     logger.info("Tracker %s", message)
     assert redact_announces(message) == Redaction.redact_value(message) == message
     assert caplog.records[-1].getMessage() == render(caplog.records[-1].getMessage()).plain == f"Tracker {message}"
@@ -2058,6 +2164,17 @@ def test_mixed_folder_and_file_seasons_are_rejected(job):
     write(job / "BASE.torrent", info)
     with pytest.raises(ValueError, match="claimed season"):
         prepare(job, **RECORD, complete=True, episode_count=2)
+
+
+def test_inner_folder_does_not_get_filename_episode_exception(job):
+    update(job, season="S01", tv_pack=True, episode="E01-E02")
+    pack(job, 1, 2)
+    info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+    for item in info[b"files"]:
+        item[b"path"].insert(0, b"1st Season [Group] - 02v3")
+    write(job / "BASE.torrent", info)
+    review = prepare(job, **RECORD, complete=True, episode_count=2, airing="finished")
+    assert any("claimed season" in check for check in review["unresolved"])
 
 
 @pytest.mark.parametrize("folder", ["Example Final Season", "Example Season 1-2", "Example Season 1 - 2", "Example Season - 01", "Example Season 1 - 2 [Group]"])

@@ -14,6 +14,7 @@ from PIL import Image
 from torf import Torrent
 
 from src import screenshot_manifest
+from src.animez_labels import season_labels
 from src.meta import Meta
 from src.slot_rules.profile import H264, H265, MPEG2, VC1, bitrate_kbps, codec_from_text, language_code, parse_mediainfo_text
 from src.torrent_manifest import TorrentManifest
@@ -483,18 +484,6 @@ def classify_video(filename: str) -> tuple[str, int | None, int | None]:
     return "episodes", int(match[1]) if match and match[1] else None, int(match[2]) if match else None
 
 
-# Consume the full ordinal before looking for a prefix such as "Season 2".
-# The spaced dash in "2nd Season - 01" introduces the episode.
-_SEASON_LABEL = re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"(?P<ordinal>\d{1,3})(?:st|nd|rd|th)[ ._-]*Season"
-    r"|(?:S|Season(?:[ ._]*|-))(?P<number>\d{1,3})(?:E\d+(?:v\d+)?)?"
-    r"|Seasons?)(?=[\W_]|$)",
-    re.I,
-)
-_SEASON_CONTINUATION = re.compile(r"\s*(?:[-~&+\u2010-\u2015\u2212]|to\b|and\b)\s*(?:S(?:eason\s*)?)?\d{1,3}(?=[\W_]|$)", re.I)
-
-
 def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = {"episodes": [], "specials": [], "extras": []}
     numbers: list[int] = []
@@ -513,23 +502,19 @@ def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool,
         raise ValueError(f"Episode coverage conflicts with the torrent: found {len(groups['episodes'])} regular videos for {review.expected_files} expected")
     if meta.tv_pack:
         # Some releases use bare episode numbers inside season folders.
-        ambiguous = False
-        for index, path in enumerate((info[b"name"].decode(), *groups["episodes"])):
-            for label in _SEASON_LABEL.finditer(path):
-                if value := label["ordinal"] or label["number"]:
-                    seasons.add(int(value))
-                else:
-                    ambiguous = True
-                suffix = path[label.end() :]
-                # A spaced dash can introduce the episode in the filename,
-                # but the same syntax in a folder may declare two seasons.
-                episode_suffix = index > 0 and "/" not in suffix and re.match(r"\s+-\s+\d", suffix)
-                if not episode_suffix and _SEASON_CONTINUATION.match(suffix):
-                    ambiguous = True
+        folders = {info[b"name"].decode()}
+        labels: set[int | None] = set()
+        for path in groups["episodes"]:
+            *parents, filename = path.split("/")
+            folders.update(parents)
+            labels.update(season_labels(filename, filename=True))
+        for folder in folders:
+            labels.update(season_labels(folder, filename=False))
+        seasons.update(value for value in labels if value is not None)
         claimed = re.fullmatch(r"S?(\d+)", str(meta.season or meta.season_int or "").strip(), re.I)
         if seasons and ((claimed and seasons != {int(claimed[1])}) or (meta.season_int and seasons != {int(meta.season_int)})):
             raise ValueError("The torrent season conflicts with the claimed season")
-        if ambiguous or (seasons and not claimed):
+        if None in labels or (seasons and not claimed):
             review.unresolved.append("Confirm that the torrent matches the claimed season.")
     if review.coverage:
         start, *ends = map(int, review.coverage.split("-"))

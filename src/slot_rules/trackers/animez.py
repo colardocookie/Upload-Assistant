@@ -4,29 +4,11 @@ import re
 from collections.abc import Sequence
 from typing import Any, cast
 
+from src.animez_labels import episode_ranges
 from src.dupe_checking import DupeEntry, DupeInput
 from src.meta import Meta
 from src.slot_rules.models import SlotDecision, Verdict
 from src.slot_rules.pages import TRANSCRIBED
-
-_RANGE_SEPARATOR = r"(?:[-\u2010-\u2015\u2212~\uff5e\u301c]|to(?=\s|E?\d|$))"
-_EPISODE_LABEL = re.compile(
-    rf"(?:\s-\s+E?|S\d+E|\bE)(\d{{1,6}})(?:v\d+)?(?:\s*{_RANGE_SEPARATOR}\s*E?(\d{{1,6}})(?:v\d+)?)?(?=$|[\W_]|[a-z]+\d)",
-    re.I,
-)
-_RELEASE_METADATA = re.compile(
-    r"\(\d{4}\)|\[(?:HDR10\+?|DV|HLG|\d{3,4}p|10-bit|Dual Audio|Multi Audio|English Dubbed|RAW)\]"
-    r"|\[(?!(?:Ep(?:isode)?s?|E|S|x|v)[._-]?\d)[a-z][\w.-]*\]"
-    r"|\b(?:\d{3,4}p|[xh]\.?26[45])\b",
-    re.I,
-)
-
-
-def _unparsed_continuation(tail: str) -> bool:
-    # Metadata can interrupt an episode list. Keep bracketed episode labels
-    # and inspect the entire remainder, including anything after a group tag.
-    continuation = _RELEASE_METADATA.sub(" ", tail)
-    return bool(re.match(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|\+(?!\s*(?:Specials|Extras)\b)|through\b|thru\b)", continuation, re.I) or re.search(r"\d", continuation))
 
 
 def _number(value: object) -> int | None:
@@ -61,9 +43,8 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     for label in (name, row.get("title"), row.get("release_name")):
         if not isinstance(label, str):
             continue
-        for episode in _EPISODE_LABEL.finditer(label):
-            first, last = int(episode[1]), int(episode[2] or episode[1])
-            uncertain |= _unparsed_continuation(label[episode.end() :])
+        for first, last, continuation in episode_ranges(label):
+            uncertain |= continuation
             if first != last and (start is None) != (end is None):
                 uncertain = True
             uncertain |= first > last or start not in (None, first) or end not in (None, last)

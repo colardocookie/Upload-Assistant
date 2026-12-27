@@ -931,8 +931,12 @@ class AnimeZTracker:
                     or prior.get("coverage_uncertain")
                     or any(entry.get(field) is not None and prior.get(field) not in (None, entry.get(field)) for field in ("episode_start", "episode_end", "collection"))
                 )
+                # Keep the first display name, but never let search order
+                # shrink the coverage observed for this torrent.
+                starts = [start for item in (prior, entry) if (start := item.get("episode_start")) is not None]
+                ends = [end for item in (prior, entry) if (end := item.get("episode_end")) is not None]
                 entry = cast(DupeEntry, {**entry, **{k: v for k, v in prior.items() if v is not None and v != ""}})
-                entry["coverage_uncertain"] = bool(uncertain)
+                entry.update(episode_start=min(starts, default=None), episode_end=max(ends, default=None), coverage_uncertain=bool(uncertain))
             results[key] = entry
         return list(results.values())
 

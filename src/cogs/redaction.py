@@ -40,12 +40,18 @@ class PathAwareEncoder(json.JSONEncoder):
         return super().default(o)
 
 
-# Require a URL origin so that source paths containing "announce" are left
-# intact. A Rich tag can start immediately after either kind of announce URL.
+# An HTTP request line can contain just the path. Require a standalone
+# leading slash and a second segment in that case. Query-only relative
+# requests are handled by _PRIVATE_QUERY so their parameter names survive.
+_PATH_SEGMENT = r"""[^/\s"'<>?#\[`|]+"""
+_ORIGIN = r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[`|]*@)?(?P<host>\[[\da-f:.]+\](?::\d+)?|[^/\s"'<>?#\[\]`|]+)"""
+_RELATIVE = r"""(?:^|(?<=[\s"'<>(){}\[\],;:=`|*]))""" rf"(?=/{_PATH_SEGMENT}/)"
+# A period or Markdown emphasis can close a sentence or wrapper, but
+# cannot split a filename or identifier such as announce.py or announce_url.
+_ENDPOINT_END = r"""(?=[/?]|(?:[.!:]|__?|~~)?(?:[\s"'<>()\]},;`|*]|\[[a-z#/@][^\[\]\n]*\]|$))"""
 _ANNOUNCE_PATH = re.compile(
-    r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[`|]*@)?(?P<host>\[[\da-f:.]+\](?::\d+)?|[^/\s"'<>?#\[\]`|]+)"""
-    r"""/(?:[^/\s"'<>?#\[`|]+/)*announce(?:\.php)?(?=_*(?:[/?#\s"'<>)\[\]},.;:!`|*~]|$))"""
-    r"""(?:[/?#][^\s"'<>\[`|]*)?""",
+    rf"""(?:{_ORIGIN}|{_RELATIVE})/(?:{_PATH_SEGMENT}/)*announce(?:\.php)?{_ENDPOINT_END}"""
+    r"""(?:[/?][^\s"'<>\[`|]*)?""",
     re.I,
 )
 _PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[`|]+""", re.I)
@@ -53,7 +59,7 @@ _PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash
 
 def redact_announces(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        origin = f"{match['scheme']}://{match['host']}"
+        origin = f"{match['scheme']}://{match['host']}" if match["scheme"] else ""
         # Underscores, stars and tildes can also occur inside a credential.
         # Preserve only trailing markup, never split the token at them.
         path = match[0]
