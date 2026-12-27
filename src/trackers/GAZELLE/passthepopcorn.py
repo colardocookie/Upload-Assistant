@@ -352,7 +352,7 @@ class PassThePopcorn:
         bbcode = BBCODE()
         desc, imagelist = bbcode.clean_ptp_description(ptp_desc, is_disc)
 
-        if not meta.skip_tracker_descriptions:
+        if desc and not meta.skip_tracker_descriptions:
             logger.info(f"{self.tracker}: [bold green]Successfully grabbed description from PassThePopcorn")
             logger.info(f"{self.tracker}: Description after cleaning:\n{desc[:1000]}...", extra={"markup": False})  # Show first 1000 characters for brevity
 

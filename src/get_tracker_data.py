@@ -69,6 +69,7 @@ class TrackerDataManager:
         cache_key = json.dumps(
             {
                 "id": tracker_id,
+                "description_cleanup": 2,  # Cached patches include the already-cleaned description.
                 "is_disc": bool(meta.is_disc),
                 "keep_images": bool(meta.keep_images),
                 "skip_descriptions": skip_tracker_descriptions,

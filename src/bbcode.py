@@ -62,7 +62,7 @@ RELEASE_GROUP_BOILERPLATE: dict[str, tuple[str, ...]] = {
     ),
     "Maghuro": (
         r"\[b\]\s*🖼️\s*Screenshots\s*\[/b\]",
-        r"\[note\]\s*\[i\][^\[]*screenshots\s+have\s+been\s+tonemapped\s+to\s+SDR\s+for\s+web\s+preview\.?\s*\[/i\]\s*\[/note\]",
+        r"\[note\]\s*\[i\][^\w\[]*screenshots\s+have\s+been\s+tonemapped\s+to\s+SDR\s+for\s+web\s+preview\.?\s*\[/i\]\s*\[/note\]",
         r"(?:\[hr\]\s*)?" + _image(r"https?://img\.ptscreens\.com/1000203577\.png"),
     ),
 }
@@ -82,14 +82,34 @@ UPLOAD_TOOL_SIGNATURES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _quoted(core: str) -> str:
-    """Match core with its inline formatting, and its own quote block when it fills one."""
-    return rf"\[quote\]\s*{_INLINE_OPEN}(?:{core}){_INLINE_CLOSE}\s*\[/quote\]|{_INLINE_OPEN}(?:{core}){_INLINE_CLOSE}"
+# These describe the source screenshots. UA adds its own notice when appropriate.
+_SCREENSHOT_TONEMAPPING = (
+    r"\bscreen\s*shots?\s+(?:(?:have\s+been|has\s+been|were|was|are|is)\s+)?"
+    r"(?:tone[\s-]*mapped(?:\s+(?:from\s+HDR\s+)?to\s+SDR)?|adapted\s+for\s+SDR\s+viewing)"
+)
+TONEMAPPED_NOTES: tuple[str, ...] = (
+    rf"{_SCREENSHOT_TONEMAPPING},?\s+for\s+(?:reference(?:\s+purposes)?(?:\s+only)?|web\s+preview)\b[.!]?",
+    # Without the reference wording, only match a whole line or BBCode block.
+    rf"(?m)(?:^|(?<=\]))[ \t]*{_SCREENSHOT_TONEMAPPING}[.!]?[ \t]*(?=$|\[/)",
+    r"\bAs\s+capturas\s+de\s+tela\s+foram\s+adaptadas\s+para\s+visualização\s+em\s+SDR,?\s+apenas\s+para\s+referência\b[.!]?",
+    r"Foi\s+feito\s+o\s+mapeamento\s+de\s+tonalidade\s+nas\s+screenshots\b[^\[]*?\bcores\s+reais\s+do\s+v[íi]deo\.?",
+)
+_EMPTY_NOTE_WRAPPER = re.compile(r"\[(center|right|align|quote|code|pre|note|b|i|u|small|size|color|font)(?:=[^\]]*)?\]\s*\[/\1\]", re.IGNORECASE)
 
 
-# Notes that the source upload's screenshots were tonemapped. A run that tonemaps
-# adds its own tonemapped_header, so an imported note is only a duplicate.
-TONEMAPPED_NOTES: tuple[str, ...] = (_quoted(r"Foi\s+feito\s+o\s+mapeamento\s+de\s+tonalidade\s+nas\s+screenshots\b[^\[]*?\bcores\s+reais\s+do\s+v[íi]deo\.?"),)
+def _remove_tonemapped_notes(desc: str) -> str:
+    cleaned = desc
+    for pattern in TONEMAPPED_NOTES:
+        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+    if cleaned == desc:
+        return desc
+
+    # Peel empty pairs from the inside out. A wrapper shared with release
+    # notes or images must keep both its opening and closing tags.
+    while True:
+        cleaned, count = _EMPTY_NOTE_WRAPPER.subn("", cleaned)
+        if not count:
+            return cleaned.strip()
 
 
 # Bold - KEEP
@@ -229,18 +249,15 @@ class BBCODE:
         imagelist: list[dict[str, Any]] = []
 
         if "framestor" in meta and meta.framestor:
-            framestor_desc = desc
-            save_path = Path(meta.base_dir) / "tmp" / meta.uuid
-            Path(save_path).mkdir(parents=True, exist_ok=True)
-            nfo_file_path = Path(save_path) / "bhd.nfo"
-            with Path(nfo_file_path).open("w", encoding="utf-8") as f:
-                try:
-                    f.write(framestor_desc)
-                finally:
-                    f.close()
-            logger.info(f"[green]FraMeSToR NFO saved to {nfo_file_path}")
-            meta.nfo = True
-            meta.bhd_nfo = True
+            # This separate description is reviewed directly from the NFO.
+            framestor_desc = _remove_tonemapped_notes(desc)
+            if not self.is_only_bbcode(framestor_desc):
+                nfo_file_path = Path(meta.base_dir) / "tmp" / meta.uuid / "bhd.nfo"
+                nfo_file_path.parent.mkdir(parents=True, exist_ok=True)
+                nfo_file_path.write_text(framestor_desc, encoding="utf-8")
+                logger.info(f"[green]FraMeSToR NFO saved to {nfo_file_path}")
+                meta.nfo = True
+                meta.bhd_nfo = True
 
         desc = self.remove_known_boilerplate(desc)
 
@@ -641,10 +658,10 @@ class BBCODE:
 
     def remove_known_boilerplate(self, desc: str) -> str:
         """Remove release group boilerplate, upload tool signatures and tonemapped notes."""
-        for patterns in (*RELEASE_GROUP_BOILERPLATE.values(), *UPLOAD_TOOL_SIGNATURES.values(), TONEMAPPED_NOTES):
+        for patterns in (*RELEASE_GROUP_BOILERPLATE.values(), *UPLOAD_TOOL_SIGNATURES.values()):
             for pattern in patterns:
                 desc = re.sub(pattern, "", desc, flags=re.IGNORECASE)
-        return desc
+        return _remove_tonemapped_notes(desc)
 
     def is_only_bbcode(self, desc: str) -> bool:
         # Remove all BBCode tags

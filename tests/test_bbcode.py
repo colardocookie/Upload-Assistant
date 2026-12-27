@@ -1,8 +1,11 @@
 # ruff: noqa: S101
 import asyncio
 
+import pytest
+
 from src.bbcode import BBCODE
 from src.get_desc import DescriptionBuilder
+from src.meta import Meta
 from src.trackers.NEXUSPHP import NEXUSPHP
 from src.trackers.NEXUSPHP.ptskit import Ptskit
 from src.trackersetup import get_tracker_framework
@@ -499,6 +502,45 @@ def test_portuguese_tonemapped_note_is_removed() -> None:
 
     assert _clean_unit3d(note) == ("", [])
     assert _clean_unit3d(f"Fictional notes.\n{note}\n[center]{SHOT}[/center]") == ("Fictional notes.", ["https://img.example/s1.png"])
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "  Screenshots have been tonemapped for reference  ",
+        "[center][code] Screenshots have been tonemapped for reference [/code][/center]",
+        "[quote][b]SCREENSHOTS were tone-mapped to SDR for reference only![/b][/quote]",
+        "Screenshots have been tone mapped from HDR to SDR.",
+        "[i]Screenshots are tonemapped[/i]",
+        "[note]Screenshots have been adapted for SDR viewing, for reference only.[/note]",
+        "[align=center]As capturas de tela foram adaptadas para visualização em SDR, apenas para referência.[/align]",
+        "[color=#ff0000]Screenshots&nbsp;are tone mapped\nfor reference.[/color]",
+    ],
+)
+def test_tonemapped_notice_is_removed_before_import_without_losing_images(note) -> None:
+    assert _clean_unit3d(note) == ("", [])
+    assert _clean_unit3d(f"{note}\n[b]Release notes.[/b]\n[center]{note}\n{SHOT}[/center]") == ("[b]Release notes.[/b]", ["https://img.example/s1.png"])
+
+
+def test_tonemapped_notice_keeps_surrounding_text_and_shared_formatting() -> None:
+    desc = "[quote][b]Source notes. Screenshots have been tonemapped for reference.[/b]\nAudio notes.[/quote]"
+    assert _clean_unit3d(desc)[0] == "[quote][b]Source notes. [/b]\nAudio notes.[/quote]"
+
+    prose = "Screenshots have been adapted for SDR viewing, for comparison. The feature was tone-mapped for reference. Only two screenshots were tonemapped."
+    assert _clean_unit3d(prose)[0] == prose
+
+
+def test_bhd_framestor_nfo_uses_only_the_remaining_description(tmp_path) -> None:
+    meta = Meta(base_dir=str(tmp_path), uuid="release", framestor=True)
+    nfo = tmp_path / "tmp" / "release" / "bhd.nfo"
+    note = "[center][code] Screenshots have been tonemapped for reference [/code][/center]"
+
+    BBCODE().clean_bhd_description(note, meta)
+    assert not meta.bhd_nfo and not meta.nfo and not nfo.exists()
+
+    BBCODE().clean_bhd_description(f"Release notes.\n{note}", meta)
+    assert meta.bhd_nfo and meta.nfo
+    assert nfo.read_text(encoding="utf-8").strip() == "Release notes."
 
 
 def test_tonemapped_note_inside_a_longer_quote_keeps_the_quote_balanced() -> None:

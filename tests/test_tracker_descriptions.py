@@ -1,7 +1,10 @@
 # ruff: noqa: S101
 
 import asyncio
+import json
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import src.get_tracker_data as tracker_data_module
@@ -10,9 +13,11 @@ from src import webui_events
 from src.description_review import apply_saved_draft, discard_review, draft, load_review, save_review
 from src.get_tracker_data import TrackerDataManager
 from src.meta import Meta
+from src.metadata_cache import tracker_metadata_cache_for
 from src.tracker_descriptions import DescriptionCandidate, TrackerDescriptionMode, add_candidate, description_fingerprint, resolve_description_mode, score_release_name
 from src.trackermeta import update_meta_with_unit3d_data, update_metadata_from_tracker
 from src.trackers.common import Common
+from src.trackers.GAZELLE.passthepopcorn import PassThePopcorn
 
 
 def test_legacy_options_resolve_to_explicit_description_modes():
@@ -128,13 +133,16 @@ def test_selected_tracker_description_can_be_discarded(monkeypatch):
     asyncio.run(run())
 
 
-def test_unit3d_source_id_does_not_skip_interactive_description_review(monkeypatch):
+@pytest.mark.parametrize("body", ["tracker text", ""])
+def test_unit3d_source_id_only_prompts_for_remaining_tracker_text(monkeypatch, body):
+    notice = "[center][code] Screenshots have been tonemapped for reference [/code][/center]"
+
     class FakeResponse:
         @staticmethod
         def json():
             return {
                 "attributes": {
-                    "description": "tracker text",
+                    "description": f"{body}\n{notice}",
                     "tmdb_id": 949,
                     "imdb_id": 113277,
                     "tvdb_id": 0,
@@ -156,8 +164,9 @@ def test_unit3d_source_id_does_not_skip_interactive_description_review(monkeypat
 
     async def run():
         messages = []
+        questions = []
         monkeypatch.setattr(common_module.httpx, "AsyncClient", lambda **_kwargs: FakeClient())
-        monkeypatch.setattr(common_module.cli_ui, "ask_string", lambda *_args, **_kwargs: "d")
+        monkeypatch.setattr(common_module.cli_ui, "ask_string", lambda question: questions.append(question) or "d")
         monkeypatch.setattr(common_module.logger, "info", lambda message, **_kwargs: messages.append(str(message)))
         meta = Meta({"tracker_ids": {"AITHER": "123"}, "unattended": False})
 
@@ -170,10 +179,54 @@ def test_unit3d_source_id_does_not_skip_interactive_description_review(monkeypat
             public_torrent_url="https://aither.example/torrents/",
         )
 
-        assert result[4] is None
+        assert result[0] == 949
+        assert len(questions) == (1 if body else 0)
+        assert result[4] == (None if body else "")
+        assert all("tonemapped" not in message for message in messages)
         assert "Searching for information on [bold cyan]Aither[/bold cyan] (https://aither.example/torrents/123)" in messages
 
     asyncio.run(run())
+
+
+def test_ptp_skips_empty_description_review_but_keeps_images(monkeypatch):
+    ptp = PassThePopcorn({"DEFAULT": {}, "TRACKERS": {"PASSTHEPOPCORN": {}}})
+    meta = Meta(keep_images=True, unattended=False)
+    response = httpx.Response(200, text="[quote]Screenshots have been tonemapped for reference.[/quote]\nhttps://img.example/shot.png")
+    monkeypatch.setattr(httpx.AsyncClient, "get", AsyncMock(return_value=response))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr("src.trackers.GAZELLE.passthepopcorn.prompt_in_thread", AsyncMock(side_effect=AssertionError("unexpected description prompt")))
+
+    images = asyncio.run(ptp.get_ptp_description("123", meta, ""))
+
+    assert not meta.description and not meta.saved_description
+    assert [image["img_url"] for image in images] == ["https://img.example/shot.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "Release notes."])
+async def test_webui_reviews_only_cleaned_tracker_text_even_with_an_old_cache(tmp_path, monkeypatch, body):
+    config = {"DEFAULT": {}, "TRACKERS": {"HDBITS": {"use_for_search": True}}}
+    manager = TrackerDataManager(config)
+    meta = Meta(base_dir=str(tmp_path), uuid="release", tracker_ids={"HDBITS": "123"}, unattended=False)
+    source = f"[note]Screenshots have been adapted for SDR viewing, for reference only.[/note]\n{body}"
+    old_key = json.dumps({"id": "123", "is_disc": False, "keep_images": False, "skip_descriptions": False}, sort_keys=True)
+    cache = tracker_metadata_cache_for(tmp_path, config)
+    await cache.set("hdbits", "torrent", old_key, {"match": True, "metadata": {"description": source}})
+
+    tracker = AsyncMock()
+    tracker.get_info_from_torrent_id.return_value = (1234567, 0, "Release", None, source)
+    prompt = AsyncMock(return_value="")
+    monkeypatch.setitem(tracker_data_module.tracker_class_map, "HDBITS", lambda **_kwargs: tracker)
+    monkeypatch.setattr(tracker_data_module, "prompt_in_thread", prompt)
+    monkeypatch.setenv("UA_WEBUI_ACTIVE", "1")
+
+    await manager.get_tracker_data(None, meta, "Release", "Release")
+
+    assert meta.imdb_id == 1234567
+    assert meta.description == body
+    assert bool(meta.saved_description) == bool(body)
+    assert prompt.await_count == (1 if body else 0)
+    assert load_review(tmp_path / "tmp" / "release").get("content") == (body or None)
 
 
 def test_webui_tracker_description_is_saved_and_shown(tmp_path, monkeypatch):
