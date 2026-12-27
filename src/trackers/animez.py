@@ -19,7 +19,7 @@ from torf import Torrent
 from src import screenshot_manifest
 from src.animez_labels import season_labels
 from src.meta import Meta
-from src.slot_rules.profile import H264, H265, MPEG2, VC1, bitrate_kbps, codec_from_text, language_code, parse_mediainfo_text
+from src.slot_rules.profile import H264, H265, MPEG2, VC1, codec_from_text, language_code, parse_mediainfo_text
 from src.torrent_manifest import TorrentManifest
 
 FORMATS = ("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC")
@@ -245,6 +245,18 @@ _COMMENTARY_AUDIO = re.compile(
     r"\b(?:commentary|comm\.?|director'?s?\s+comm\w*|cast\s+comm\w*|staff\s+comm\w*|audio\s+description|descriptive|visual(?:ly)?\s+impair\w*)\b",
     re.I,
 )
+_AUDIO_128_LABEL = re.compile(r"(?<![a-z0-9])(?<!\d[.,])128(?:[.,]0+)?\s*k(?:b(?:it)?(?:/s|ps))?\b", re.I)
+
+
+def _audio_kbps(value: str) -> float | None:
+    """MediaInfo uses bare bits per second in JSON and scaled units in text."""
+    match = re.match(r"(\d+(?:[.,]\d+)?)(?:([km]?)b(?:it)?(?:/s|ps)\b|$)", re.sub(r"\s+", "", value), re.I)
+    if not match:
+        return None
+    number = float(match[1].replace(",", "."))
+    if not match[2]:
+        return number / 1000
+    return number * 1000 if match[2].lower() == "m" else number
 
 
 def _is_commentary_audio(track: Mapping[str, str]) -> bool:
@@ -333,6 +345,7 @@ def _mediainfo_sections_from_meta(meta: Meta) -> list[tuple[str, dict[str, str]]
             continue
         fields: dict[str, str] = {}
         for source, target in (
+            ("ID", "id"),
             ("Format", "format"),
             ("Format_Version", "format version"),
             ("Format_Profile", "format profile"),
@@ -350,11 +363,17 @@ def _mediainfo_sections_from_meta(meta: Meta) -> list[tuple[str, dict[str, str]]
     return sections
 
 
+def _audio_measurements(meta: Meta) -> dict[tuple[str, str], float]:
+    """Match unrounded JSON rates to the same stream and title in the text report."""
+    return {
+        (fields["id"], fields.get("title", "")): rate
+        for kind, fields in _mediainfo_sections_from_meta(meta)
+        if kind == "audio" and fields.get("id") and (rate := _audio_kbps(fields.get("bit rate", ""))) is not None
+    }
+
+
 def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_report: bool = True) -> list[str]:
-    if report is not None and (require_report or report.is_file()):
-        sections = parse_mediainfo_text(report.read_text(encoding="utf-8-sig"))
-    else:
-        sections = _mediainfo_sections_from_meta(meta)
+    sections = _mediainfo_sections(meta, report, require_report=require_report)
     videos = [fields for kind, fields in sections if kind == "video"]
     tracks = [fields for kind, fields in sections if kind == "audio"]
     if not videos or not tracks or not any(kind == "general" for kind, _ in sections):
@@ -394,10 +413,12 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
         checks.append("Confirm 8-bit or 10-bit video.")
     elif depth not in {"8", "10"}:
         raise ValueError("AnimeZ requires 8-bit or 10-bit video")
-    main_tracks = [track for track in tracks if not _is_commentary_audio(track)] or tracks
+    numbered = list(enumerate(tracks, 1))
+    main_tracks = [(index, track) for index, track in numbered if not _is_commentary_audio(track)] or numbered
     commentary_excluded = len(main_tracks) < len(tracks)
+    measurements = _audio_measurements(meta)
     truehd = ac3 = False
-    for track in main_tracks:
+    for index, track in main_tracks:
         fmt = track.get("format", "").upper()
         if not fmt:
             checks.append("Confirm audio codecs and AC-3 compatibility for TrueHD.")
@@ -407,12 +428,23 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
             raise ValueError("Unsupported AnimeZ audio codec")
         ac3 |= fmt in {"AC-3", "AC3"}
         truehd |= "TRUEHD" in fmt or "MLP FBA" in fmt
-        rate = bitrate_kbps(track.get("bit rate"))
+        rate = _audio_kbps(track.get("bit rate", ""))
+        # At either boundary use the exact rate when it agrees with the rounded report.
+        if rate in (127, 128):
+            measured = measurements.get((track.get("id", ""), track.get("title", "")))
+            if measured is not None and abs(measured - rate) <= 0.5:
+                rate = measured
         if rate is not None and rate < 128 and meta.type not in {"WEBDL", "WEB-DL"}:
-            raise ValueError("Audio below 128 kb/s requires WEB-DL")
+            # A 128 kb/s encode can average slightly less. Only this track's own label qualifies.
+            if rate >= 127 and _AUDIO_128_LABEL.search(track.get("title", "")):
+                continue
+            details = " ".join(filter(None, (track.get("language"), track.get("format"))))
+            label = f"Audio #{index} ({details})" if details else f"Audio #{index}"
+            reason = "The track has no 128 kb/s label" if rate >= 127 else "This is below the tolerance for a 128 kb/s track"
+            raise ValueError(f"{label} measures {rate:g} kb/s. {reason}. Only WEB-DL is exempt.")
     if truehd and not ac3:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
-    audio_override = [track.get("language") for track in main_tracks] if commentary_excluded else None
+    audio_override = [track.get("language") for _, track in main_tracks] if commentary_excluded else None
     tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks, audio_override=audio_override)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
     if "HDR10+" in hdr:
@@ -700,6 +732,7 @@ def _input_stamp(job: Path, meta: Meta, torrent: Path, report: Path) -> str:
         "original_language",
     )
     inputs = {key: getattr(meta, key) for key in attributes}
+    inputs["audio_measurements"] = list(_audio_measurements(meta).items())
     paths = [torrent, report, job / "screenshot_manifest.json", *screenshot_manifest.files(job.parent.parent, job.name)]
     stamps = []
     for path in paths:

@@ -298,6 +298,104 @@ def test_bitrate_exception(job: Path):
     assert prepare(job, **RECORD)["ua_type"] == "WEBDL"
 
 
+def test_animez_labeled_opus_bluray_encode(job: Path, native_job: Meta, native_tracker: AnimeZTracker):
+    native_job.type, native_job.source = "ENCODE", "BluRay"
+    native_job.original_language, native_job.audio_languages = "ja", ["Japanese", "English"]
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nVideo\nFormat : HEVC\nBit depth : 10 bits\n"
+        "Audio #1\nID : 2\nFormat : Opus\nBit rate : 127 kb/s\nTitle : Japanese 128 kbps\nLanguage : Japanese\n"
+        "Audio #2\nID : 3\nFormat : Opus\nBit rate : 128 kb/s\nTitle : English 128 kbps\nLanguage : English\n"
+    )
+    native_job.mediainfo = {
+        "media": {
+            "track": [
+                {"@type": "Audio", "ID": "2", "Format": "Opus", "BitRate": "127424", "Title": "Japanese 128 kbps"},
+                {"@type": "Audio", "ID": "3", "Format": "Opus", "BitRate": "127930", "Title": "English 128 kbps"},
+            ]
+        }
+    }
+    assert native_tracker.get_additional_checks(native_job)
+    review = prepare(job, **RECORD, meta=native_job)
+    assert "[Dual Audio]" in review["name"]
+    assert not any("128" in check for check in review["unresolved"])
+
+    # The same displayed 127 can round up from below the lower bound.
+    native_job.mediainfo["media"]["track"][0]["BitRate"] = "126999"
+    with pytest.raises(ValueError, match=r"Audio #1.*126\.999 kb/s"):
+        prepare(job, **RECORD, meta=native_job, previous=review)
+    with pytest.raises(TrackerRuleError, match=r"Audio #1.*126\.999 kb/s"):
+        native_tracker.get_additional_checks(native_job)
+
+
+def test_animez_rounded_rate_needs_matching_track(job: Path, native_job: Meta, native_tracker: AnimeZTracker):
+    native_job.type, native_job.source = "ENCODE", "BluRay"
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text("General\nVideo\nFormat : HEVC\nAudio\nID : 2\nFormat : Opus\nBit rate : 128 kb/s\nTitle : Japanese\n")
+    audio = {"@type": "Audio", "ID": "3", "Format": "Opus", "BitRate": "127930", "Title": "Japanese"}
+    native_job.mediainfo = {"media": {"track": [audio]}}
+    assert native_tracker.get_additional_checks(native_job)
+    audio["ID"] = "2"
+    with pytest.raises(TrackerRuleError, match=r"127\.93 kb/s.*no 128 kb/s label"):
+        native_tracker.get_additional_checks(native_job)
+
+
+@pytest.mark.parametrize(
+    "rate,title,allowed",
+    [
+        ("128 kb/s", "", True),
+        ("127 kb/s", "Opus 128 kbps", True),
+        ("127.424 kb/s", "Opus [128 KB/S]", True),
+        ("127.9 kb/s", "Opus 128kbit/s", True),
+        ("0.127 Mb/s", "128k", True),
+        ("127 424 b/s", "128 kbps", True),
+        ("127 kb/s", "", False),
+        ("127 kb/s", "Episode 128", False),
+        ("127 kb/s", "1128 kbps", False),
+        ("127 kb/s", "128 kHz", False),
+        ("127 kb/s", "127.128 kbps", False),
+        ("127 kb/s", "128.1 kbps", False),
+        ("127 kb/s", "96 kbps", False),
+        ("126.999 kb/s", "Opus 128 kbps", False),
+        ("96 kb/s", "Opus 128 kbps", False),
+    ],
+)
+def test_animez_audio_floor_is_per_track(job: Path, native_job: Meta, native_tracker: AnimeZTracker, rate: str, title: str, allowed: bool):
+    native_job.type, native_job.source = "ENCODE", "BluRay"
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nVideo\nFormat : HEVC\nBit depth : 10 bits\n"
+        "Audio #1\nFormat : Opus\nBit rate : 128 kb/s\nTitle : 128 kbps\nLanguage : English\n"
+        "Audio #2\nFormat : AAC\nBit rate : 96 kb/s\nTitle : Commentary\n"
+        f"Audio #3\nFormat : Opus\nBit rate : {rate}\nTitle : {title}\nLanguage : Japanese\n"
+    )
+    if allowed:
+        assert native_tracker.get_additional_checks(native_job)
+    else:
+        with pytest.raises(TrackerRuleError, match=r"Audio #3.*Japanese.*Opus.*128 kb/s") as error:
+            native_tracker.get_additional_checks(native_job)
+        assert rate in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "bps,title,allowed", [(128000, "", True), ("127424", "128 kbps", True), (127000, "128 kbps", True), ("127424", "", False), (126999, "128 kbps", False)]
+)
+def test_animez_audio_floor_in_json_preview(job: Path, native_job: Meta, native_tracker: AnimeZTracker, bps: str | int, title: str, allowed: bool):
+    native_job.type, native_job.source = "ENCODE", "BluRay"
+    (job / "MEDIAINFO_CLEANPATH.txt").unlink()
+    native_job.mediainfo = {
+        "media": {
+            "track": [
+                {"@type": "General"},
+                {"@type": "Video", "Format": "HEVC", "BitDepth": "10"},
+                {"@type": "Audio", "Format": "Opus", "BitRate": bps, "Title": title},
+            ]
+        }
+    }
+    if allowed:
+        assert native_tracker.get_additional_checks(native_job)
+    else:
+        with pytest.raises(TrackerRuleError, match=r"Audio #1.*128 kb/s"):
+            native_tracker.get_additional_checks(native_job)
+
+
 @pytest.mark.parametrize("extension", ["iso", "m2ts", "webm", "ts", "m4v", "zip", "ass"])
 def test_container_rules(job: Path, extension: str):
     write(job / "BASE.torrent", {**INFO, b"name": f"Example.{extension}".encode()})

@@ -28,6 +28,8 @@ The preview supports MKV, MP4 and AVI video in private v1 torrents. OGG/OGM requ
 
 The review counts regular videos separately from recognized specials and extras. The declared range must match the regular file count. Duplicate episode numbers, mixed seasons, out-of-range episodes and mismatched special or extra declarations block submission. Check the file lists in the preview, especially for unusual naming. Eligibility questions such as ambiguous episode labels, ongoing TV ownership, mixed containers and MediaInfo exceptions require interactive confirmation before a draft can be created. General reminders remain visible in the review.
 
+UA checks each main audio track separately. For a track measuring at least 127 but less than 128 kb/s, UA accepts an explicit 128 kbps label in that track's own MediaInfo title. For example, a Japanese Opus track labeled 128 kbps can average 127.424 kb/s. A label on the English track alone does not qualify the Japanese track. A track below 127 kb/s still requires the WEB-DL exception.
+
 Disc structures, printed media, audiobooks and entries without matching MAL metadata are outside this tool's scope. The local 16 MiB torrent limit is a tool limit. The managed base torrent is a comparison reference and may contain a placeholder announce. **Do not upload or seed the UA base.**
 
 ## Source and description
