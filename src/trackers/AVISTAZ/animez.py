@@ -34,11 +34,13 @@ from src.trackers.animez import (
     VIDEO_EXTENSIONS,
     AnimeZReleaseReview,
     MissingScreenshotsError,
-    classify_video,
+    half_episode,
     language_tags,
     main_audio_languages,
     make_candidate,
     media_tags,
+    pack_coverage,
+    pack_filenames,
     prepare,
     review_title,
     verify_candidate,
@@ -577,42 +579,28 @@ def _plain_description(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _episode_coverage(meta: Meta) -> str:
-    expected = r"E?\d+-E?\d+" if meta.tv_pack else r"E?\d+"
-    if re.fullmatch(expected, meta.episode, re.I):
-        return meta.episode
+async def _pack_files(meta: Meta) -> list[str]:
     if not meta.tv_pack:
-        return str(meta.episode_int) if meta.episode_int > 0 else ""
-    numbers: set[int] = set()
-    seasons: set[int] = set()
-    for filename in meta.filelist or []:
-        path = Path(filename)
-        if path.suffix.lower() not in VIDEO_EXTENSIONS:
-            continue
-        kind, season, number = classify_video(path.name)
-        if kind != "episodes":
-            continue
-        if season is not None:
-            seasons.add(season)
-        if number is None or number in numbers:
-            return ""
-        numbers.add(number)
-    if len(seasons) > 1 or len(numbers) < 2 or max(numbers) - min(numbers) + 1 != len(numbers):
-        return ""
-    return f"{min(numbers):02d}-{max(numbers):02d}"
+        return []
+    job = Path(meta.base_dir) / "tmp" / meta.uuid if meta.uuid else None
+    return await asyncio.to_thread(pack_filenames, meta, job)
 
 
 def _answer(meta: Meta, key: str) -> Any:
     return meta.answers.get(key, meta.manual_answers.get(key))
 
 
-def _resolved_coverage(meta: Meta, format_name: str) -> str:
+def _resolved_coverage(meta: Meta, format_name: str, files: list[str]) -> str:
     if format_name == "MOVIE":
         return ""
     answered = _answer(meta, "animez.episodes")
+    if meta.tv_pack:
+        return pack_coverage(meta, files, answered.strip() if isinstance(answered, str) else "")
     if isinstance(answered, str) and answered.strip():
         return answered.strip()
-    return _episode_coverage(meta)
+    if re.fullmatch(r"E?\d+", meta.episode, re.I):
+        return meta.episode
+    return str(meta.episode_int) if meta.episode_int > 0 else ""
 
 
 def _title_key(meta: Meta, record: AnimeZRecord) -> str:
@@ -759,8 +747,9 @@ def _local_title(meta: Meta) -> str:
         return ""
     year = _number(meta.year)
     format_name = "MOVIE" if meta.category == "MOVIE" else "TV"
-    coverage = _resolved_coverage(meta, format_name)
-    specials = _flag(meta, "animez.specials")
+    files = pack_filenames(meta, None) if meta.tv_pack else []
+    coverage = _resolved_coverage(meta, format_name, files)
+    specials = _flag(meta, "animez.specials") or any(map(half_episode, files))
     extras = _flag(meta, "animez.extras")
     formatted, _, _ = _format_preview_title(
         meta,
@@ -775,7 +764,7 @@ def _local_title(meta: Meta) -> str:
     return formatted
 
 
-def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str) -> AnimeZSelection:
+def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str, files: list[str]) -> AnimeZSelection:
     complete = record.format_name == "MOVIE"
     if record.airing == "finished" and record.episode_count:
         whole_pack = re.fullmatch(r"E?0*1-E?0*([1-9]\d*)", coverage, re.I)
@@ -792,7 +781,7 @@ def _selection_for(meta: Meta, record: AnimeZRecord, title: str, coverage: str) 
         "episodes": coverage or None,
         "airing": record.airing,
         "complete": complete,
-        "specials": _flag(meta, "animez.specials"),
+        "specials": _flag(meta, "animez.specials") or any(map(half_episode, files)),
         "extras": _flag(meta, "animez.extras"),
     }
 
@@ -1054,8 +1043,14 @@ class AnimeZTracker:
         )
         return value.strip() if isinstance(value, str) and value.strip() else ""
 
-    async def _ask_episodes(self, meta: Meta, record: AnimeZRecord) -> str:
-        kind = "episode range, e.g. 01-12" if meta.tv_pack else "episode number"
+    async def _ask_episodes(self, meta: Meta, record: AnimeZRecord, files: list[str]) -> str:
+        kind = "episode range (e.g. 14-26) or count starting at episode 1 (13 means 01-13)" if meta.tv_pack else "episode number"
+
+        def validate(value: str) -> str | None:
+            if meta.tv_pack and not pack_coverage(meta, files, value.strip()):
+                return "Enter an increasing range like 01-13 or a matching episode count of at least 2."
+            return None
+
         value = await ask(
             meta,
             Question(
@@ -1065,12 +1060,17 @@ class AnimeZTracker:
                 title="AnimeZ episode coverage",
                 summary={"Catalog": f"{record.title} ({record.year}, {record.format_name})"},
                 tracker=self.tracker,
+                validate=validate,
             ),
         )
-        return value.strip() if isinstance(value, str) and value.strip() else ""
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        coverage = pack_coverage(meta, files, value.strip()) if meta.tv_pack else value.strip()
+        meta.manual_answers["animez.episodes"] = coverage
+        return coverage
 
-    def _provisional_for_record(self, meta: Meta, record: AnimeZRecord, title: str, coverage: str) -> tuple[str, str]:
-        selection = _selection_for(meta, record, title, coverage)
+    def _provisional_for_record(self, meta: Meta, record: AnimeZRecord, title: str, coverage: str, files: list[str]) -> tuple[str, str]:
+        selection = _selection_for(meta, record, title, coverage, files)
         formatted, _, error = _format_preview_title(
             meta,
             title=title,
@@ -1108,7 +1108,8 @@ class AnimeZTracker:
                 note=f"{error}. Confirm the AnimeZ catalog match and AniDB main title before upload.",
             )
 
-        identity = await self._resolve_identity(meta, records, allow_prompt=allow_prompt)
+        files = await _pack_files(meta)
+        identity = await self._resolve_identity(meta, records, files, allow_prompt=allow_prompt)
         if isinstance(identity, _PreviewResolution):
             return identity
         record, selection = identity
@@ -1118,13 +1119,15 @@ class AnimeZTracker:
             )
         except (OSError, ValueError) as error:
             logger.info(f"[bold red]ANIMEZ: {error}[/bold red]")
-            formatted, _ = self._provisional_for_record(meta, record, selection["title"], selection.get("episodes") or "")
+            formatted, _ = self._provisional_for_record(meta, record, selection["title"], selection.get("episodes") or "", files)
             return _PreviewResolution(name=formatted, confirmed=False, blocked=True, note=str(error), record=record)
         review["catalog"] = asdict(record)
         meta.animez_review = dict(review)
         return _PreviewResolution(name=review["name"], confirmed=True, record=record, collection=review["collection"])
 
-    async def _resolve_identity(self, meta: Meta, records: list[AnimeZRecord], *, allow_prompt: bool) -> tuple[AnimeZRecord, AnimeZSelection] | _PreviewResolution:
+    async def _resolve_identity(
+        self, meta: Meta, records: list[AnimeZRecord], files: list[str], *, allow_prompt: bool
+    ) -> tuple[AnimeZRecord, AnimeZSelection] | _PreviewResolution:
         record = self._exact_entry(meta, records)
         if record is None:
             if allow_prompt and is_interactive(meta):
@@ -1133,7 +1136,9 @@ class AnimeZTracker:
                 record = await self._ask_entry(meta, records)
             if record is None:
                 sample = records[0]
-                provisional, _ = self._provisional_for_record(meta, sample, _main_title(meta, sample) or sample.title, _resolved_coverage(meta, sample.format_name))
+                provisional, _ = self._provisional_for_record(
+                    meta, sample, _main_title(meta, sample) or sample.title, _resolved_coverage(meta, sample.format_name, files), files
+                )
                 return _PreviewResolution(
                     name=provisional,
                     confirmed=False,
@@ -1143,14 +1148,14 @@ class AnimeZTracker:
                 )
 
         catalog_record = record
-        coverage = _resolved_coverage(meta, record.format_name)
+        coverage = _resolved_coverage(meta, record.format_name, files)
         title = _main_title(meta, record)
         if not title:
             aid, resolved_title = await self._lookup_anidb_main_title(meta, record)
             record = replace(record, anidb_id=aid)
             title = _main_title(meta, record) or resolved_title
         if not title:
-            provisional, _ = self._provisional_for_record(meta, record, record.title, coverage)
+            provisional, _ = self._provisional_for_record(meta, record, record.title, coverage, files)
             if allow_prompt and is_interactive(meta):
                 check_prompt_allowed()
                 self._preview_prompted = True
@@ -1164,17 +1169,17 @@ class AnimeZTracker:
                     needs_prompt=is_interactive(meta) and not allow_prompt,
                 )
 
-        selection = _selection_for(meta, record, title, coverage)
+        selection = _selection_for(meta, record, title, coverage, files)
         if record.format_name != "MOVIE" and not coverage and not selection.get("complete"):
             if allow_prompt and is_interactive(meta):
                 check_prompt_allowed()
                 self._preview_prompted = True
-                answered = await self._ask_episodes(meta, record)
+                answered = await self._ask_episodes(meta, record, files)
                 if answered:
                     coverage = answered
-                    selection = _selection_for(meta, record, title, coverage)
+                    selection = _selection_for(meta, record, title, coverage, files)
             if not coverage and not selection.get("complete"):
-                provisional, _ = self._provisional_for_record(meta, record, title, coverage)
+                provisional, _ = self._provisional_for_record(meta, record, title, coverage, files)
                 return _PreviewResolution(
                     name=provisional,
                     confirmed=False,
@@ -1256,6 +1261,7 @@ class AnimeZTracker:
     async def _selection(self, client: AnimeZ, meta: Meta) -> AnimeZSelection:
         records, payload = await self._catalog(client, meta)
         previous = meta.animez_review
+        files = await _pack_files(meta)
         checked = meta.tracker_status.get(self.tracker, {}).get("checked_catalog")
         if checked:
             records = [record for record in records if asdict(record) in checked]
@@ -1266,16 +1272,16 @@ class AnimeZTracker:
             known = _answer(meta, "animez.entry")
             if record is None or (known is not None and _number(known) != record.id):
                 raise AnimeZUploadError("AnimeZ catalog changed. Review and confirm the release again")
-            coverage = _resolved_coverage(meta, record.format_name)
+            coverage = _resolved_coverage(meta, record.format_name, files)
             # The catalog can omit AniDB. Preserve the ARM identity bound at confirmation.
             if not record.anidb_id:
                 record = replace(record, anidb_id=previous["selection"]["anidb_id"])
             title = _main_title(meta, record) or previous["selection"]["title"]
-            selection = _selection_for(meta, record, title, coverage)
+            selection = _selection_for(meta, record, title, coverage, files)
             if selection != previous["selection"]:
                 raise AnimeZUploadError("AnimeZ selection changed. Review and confirm the release again")
         else:
-            identity = await self._resolve_identity(meta, records, allow_prompt=True)
+            identity = await self._resolve_identity(meta, records, files, allow_prompt=True)
             if isinstance(identity, _PreviewResolution):
                 raise AnimeZUploadError(identity.note)
             record, selection = identity
@@ -1381,6 +1387,18 @@ class AnimeZTracker:
                 review = await self._review(job, meta, selection)
                 if meta.animez_review and review["name"] != meta.animez_review["name"]:
                     raise AnimeZUploadError("AnimeZ release name changed. Review and confirm the release again")
+                if selection.get("specials") and not _flag(meta, "animez.specials"):
+                    labels = ", ".join(filter(None, map(half_episode, review["files"]["specials"])))
+                    question = Question(
+                        "animez.specials",
+                        "confirm",
+                        f"Include {labels} as a special on this same AniDB entry? Choose no for a separate OVA or ONA.",
+                        tracker=self.tracker,
+                        default=False,
+                        remember=False,
+                    )
+                    if _answer(meta, question.key) is not None or not is_interactive(meta) or not await ask(meta, question):
+                        raise AnimeZUploadError(f"AnimeZ needs confirmation for {labels}. Include only specials sharing the same AniDB entry.")
                 for warning in review.get("warnings", []):
                     logger.info(f"[bold red]ANIMEZ: Warning — {warning}[/bold red]")
                 if review["unresolved"]:

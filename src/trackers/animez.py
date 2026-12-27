@@ -4,12 +4,14 @@ import argparse
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 
+import anitopy
 import bencodepy
 from PIL import Image
 from torf import Torrent
@@ -475,7 +477,7 @@ def review_title(
         pattern = re.compile(r"E?(\d+)(?:-E?(\d+))?", re.I)
         match = pattern.fullmatch(episodes or str(meta.episode))
         if not match or bool(match[2]) != bool(meta.tv_pack):
-            raise ValueError("Supply a range for a pack or a single episode number")
+            raise ValueError("Enter a pack range such as 01-13 or 14-26" if meta.tv_pack else "Enter a single episode number")
         start = int(match[1])
         if episodes and meta.episode:
             recorded = pattern.fullmatch(str(meta.episode))
@@ -519,14 +521,95 @@ def review_title(
     return AnimeZTitle(name, collection, coverage, expected_files, reminders + checks, checks)
 
 
-def classify_video(filename: str) -> tuple[str, int | None, int | None]:
+_EPISODE_PREFIX = r"(?:S(\d{1,3})E|(?<![a-z0-9])E(?:p(?:isode)?)?[ ._#]*|\s-\s+|^)"
+_HALF_EPISODE = re.compile(rf"{_EPISODE_PREFIX}(\d{{1,6}}\.5)(?:v\d+)?(?=$|[\s\[\]()_.-])", re.I)
+
+
+def half_episode(filename: str) -> str | None:
+    """Look only at episode positions, never arbitrary decimals like DDP5.1 in the title."""
+    match = _HALF_EPISODE.search(unicodedata.normalize("NFKC", Path(filename).stem))
+    return match[2] if match else None
+
+
+def classify_video(filename: str, *, in_pack: bool = True) -> tuple[str, int | None, int | None]:
     """Classify a relative path consistently for pack inference and torrent review."""
     if re.search(r"(?:^|[\W_])(?:specials?|S00E\d+|SP\d+)(?=$|[\W_])", filename, re.I):
         return "specials", None, None
     if re.search(r"(?:^|[\W_])(?:extras?|bonus|NCOP\d*|NCED\d*|creditless|trailers?)(?=$|[\W_])", filename, re.I):
         return "extras", None, None
-    match = re.search(r"(?:S(\d+)E|(?<![a-z0-9])E|\s-\s+|^(?=\d+(?:v\d+)?$))(\d{1,6})(?:v\d+)?(?=$|[\s\[(_\.])", Path(filename).stem, re.I)
-    return "episodes", int(match[1]) if match and match[1] else None, int(match[2]) if match else None
+    stem = unicodedata.normalize("NFKC", Path(filename).stem)
+    # Detect E10.5 before treating the dot after E10 as a filename separator.
+    if half := _HALF_EPISODE.search(stem):
+        return "specials", int(half[1]) if half[1] else None, None
+    if re.search(rf"{_EPISODE_PREFIX}\d+(?:v\d+)?(?:-E?\d|E\d)", stem, re.I):
+        return "episodes", None, None
+    match = re.search(r"(?:S(\d+)E|(?<![a-z0-9])E|\s-\s+|^(?=\d+(?:v\d+)?$))(\d{1,6})(?:v\d+)?(?=$|[\s\[\]()_\.])", stem, re.I)
+    if match:
+        return "episodes", int(match[1]) if match[1] else None, int(match[2])
+    if not in_pack:
+        return "episodes", None, None
+    if prefix := re.match(r"(\d{1,3})(?:v\d+)?(?:\s+-\s+|\.\s+)(?=[^\d\s])", stem, re.I):
+        return "episodes", None, int(prefix[1])
+    # Use UA's anime filename parser for Ep01, Episode 01, [01], 2x01 and numbers before media tags.
+    parsed = cast(dict[str, Any], cast(Any, anitopy).parse(Path(filename).name) or {})
+    episode = str(parsed.get("episode_number", ""))
+    season = str(parsed.get("anime_season", ""))
+    return "episodes", int(season) if re.fullmatch(r"\d{1,3}", season) else None, int(episode) if re.fullmatch(r"\d{1,6}", episode) else None
+
+
+def _base_torrent(job: Path) -> Path:
+    manifest = TorrentManifest(job.parent.parent, job.name)
+    torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
+    if torrent is None:
+        if manifest.path.exists():
+            raise ValueError("No usable base torrent in release manifest")
+        torrent = job / "BASE.torrent"
+    return torrent
+
+
+def pack_filenames(meta: Meta, job: Path | None) -> list[str]:
+    # Confirmation usually precedes hashing. Resumed jobs may have only a torrent.
+    names = [path.name for path in map(Path, meta.filelist or []) if path.suffix.lower() in VIDEO_EXTENSIONS]
+    if not names and job is not None:
+        try:
+            info = _read_torrent(_base_torrent(job))[b"info"]
+            return ["/".join(part.decode() for part in item[b"path"]) for item in info.get(b"files", [])]
+        except OSError, ValueError:
+            return []
+    return names
+
+
+def _pack_span(meta: Meta, names: Sequence[str]) -> tuple[int, int] | None:
+    if recorded := re.fullmatch(r"E?(\d+)-E?(\d+)", meta.episode, re.I):
+        return int(recorded[1]), int(recorded[2])
+    numbers: set[int] = set()
+    seasons: set[int] = set()
+    for name in names:
+        kind, season, number = classify_video(name)
+        if kind != "episodes":
+            continue
+        if season is not None:
+            seasons.add(season)
+        if number is None or number in numbers:
+            return None
+        numbers.add(number)
+    if len(seasons) > 1 or len(numbers) < 2 or max(numbers) - min(numbers) + 1 != len(numbers):
+        return None
+    return min(numbers), max(numbers)
+
+
+def pack_coverage(meta: Meta, names: Sequence[str], answer: str = "") -> str:
+    """A supplied count can stand for 01-N. Prefer a proven span for later batches."""
+    if answer and not re.fullmatch(r"\d{1,6}", answer):
+        match = re.fullmatch(r"E?(\d{1,6})-E?(\d{1,6})", answer, re.I)
+        return answer if match and int(match[1]) < int(match[2]) else ""
+    span = _pack_span(meta, names)
+    if answer:
+        count = int(answer)
+        if count < 2 or (span and span[1] - span[0] + 1 != count):
+            return ""
+        span = span or (1, count)
+    return f"{span[0]:02d}-{span[1]:02d}" if span else ""
 
 
 def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
@@ -535,12 +618,14 @@ def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool,
     seasons: set[int] = set()
     for item in info.get(b"files", [{b"path": [info[b"name"]]}]):
         filename = "/".join(part.decode() for part in item[b"path"])
-        kind, season, number = classify_video(filename)
+        kind, season, number = classify_video(filename, in_pack=meta.tv_pack)
         groups[kind].append(filename)
         if number is not None:
             numbers.append(number)
         if season is not None:
             seasons.add(season)
+    if not specials and any(map(half_episode, groups["specials"])):
+        raise ValueError("The pack contains a half episode. Declare specials only if they share the same AniDB entry.")
     if bool(groups["specials"]) != specials or bool(groups["extras"]) != extras:
         raise ValueError("The declared specials or extras do not match the torrent files")
     if len(groups["episodes"]) != review.expected_files:
@@ -661,12 +746,12 @@ def prepare(
     if not preview and (not meta.audio_languages or not meta.video_width or not meta.video_height):
         raise ValueError("Missing audio languages or video dimensions")
     report = job / "MEDIAINFO_CLEANPATH.txt"
-    manifest = TorrentManifest(job.parent.parent, job.name)
-    torrent = manifest.selected_path("ANIMEZ") or manifest.default_path(promote=False)
-    if torrent is None:
-        if manifest.path.exists():
-            raise ValueError("No usable base torrent in release manifest")
-        torrent = job / "BASE.torrent"
+    torrent = _base_torrent(job)
+    if meta.tv_pack and format_name != "MOVIE" and (not episodes or episodes.isdecimal()):
+        coverage = pack_coverage(meta, pack_filenames(meta, job), episodes or "")
+        if episodes and not coverage:
+            raise ValueError("The episode count must match the pack. Enter the actual range, for example 01-13 or 14-26.")
+        episodes = coverage or None
     selection: AnimeZSelection = {
         "episode_count": episode_count,
         "anime_id": anime_id,
@@ -770,7 +855,7 @@ def main() -> None:
         preview.add_argument("--" + flag, type=int, required=True)
     preview.add_argument("--title", required=True, help="Exact AniDB main title, including any year in it")
     preview.add_argument("--format", dest="format_name", choices=FORMATS, required=True)
-    preview.add_argument("--episodes")
+    preview.add_argument("--episodes", help="Episode number, pack range (14-26) or pack count starting at episode 1 (13 for 01-13)")
     preview.add_argument("--complete", action="store_true", help="The upload covers the entire database entry")
     preview.add_argument("--airing", choices=("ongoing", "finished"))
     preview.add_argument("--specials", action="store_true", help="Includes specials under the same AniDB ID")

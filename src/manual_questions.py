@@ -58,7 +58,7 @@ QUESTION_KEYS: dict[str, KeyInfo] = {
     "amigosshare.video_resolution": KeyInfo("Resolution of an adult video", ("2160p", "1080p", "720p", "480p")),
     "animez.collection": KeyInfo("AnimeZ collection type"),
     "animez.entry": KeyInfo("AnimeZ catalog entry ID for a matching MyAnimeList title"),
-    "animez.episodes": KeyInfo("AnimeZ episode number or range"),
+    "animez.episodes": KeyInfo("AnimeZ episode number, pack range (14-26) or pack count starting at episode 1 (13 for 01-13)"),
     "animez.extras": KeyInfo("Whether a remux includes eligible disc extras (yes/no)"),
     "animez.format": KeyInfo("AnimeZ format"),
     "animez.languages": KeyInfo("AnimeZ audio language IDs, comma-separated"),

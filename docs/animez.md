@@ -10,7 +10,7 @@ Select a record on AnimeZ yourself. Supply the internal anime ID, associated MyA
 python -m src.trackers.animez prepare tmp/example --anime-id 42 --mal-id 123 --title "Example Show" --year 2026 --format TV --episodes 01-12
 ```
 
-For a single episode, omit `--episodes` if UA already knows the number. For a pack, use an inclusive range within one season or cour. For movies, use `--format MOVIE` without episode numbers. The MAL ID must match the job. The internal AnimeZ ID and release coverage still need human confirmation.
+For a single episode, omit `--episodes` if UA already knows the number. For a pack, UA looks for consecutive regular episode numbers in the filenames or an existing base torrent. If prompted, enter an inclusive range within one season or cour. You can enter `13` for a pack running from `01-13`. For a later batch, enter the actual range, such as `14-26`. A count never replaces a known later range. For movies, use `--format MOVIE` without episode numbers. The MAL ID must match the job. The internal AnimeZ ID and release coverage still need human confirmation.
 
 | Scope | Preview behavior |
 | --- | --- |
@@ -19,6 +19,8 @@ For a single episode, omit `--episodes` if UA already knows the number. For a pa
 | Complete | Supply `--complete` only for an entire catalog entry. Movies default to Complete. Episode coverage stays in the preview but is omitted from the title. |
 
 Use `--specials` only for pack specials sharing the same AniDB entry. Use `--extras` for eligible remux extras. Upload OVAs and ONAs separately. Never rename the original video files.
+
+For example, a folder containing `S01E01` through `S01E13` plus `S01E10.5` has 13 regular episodes and one potential special. UA keeps all 14 files and previews `+ Specials`. Before creating a draft, the native uploader asks whether the half episode belongs to the same AniDB entry unless you already confirmed it with `--answer animez.specials=yes`. If it belongs to a separate entry, decline and prepare the regular episodes as a separate pack. A half episode cannot fill a gap in the regular numbering.
 
 The JSON preview includes a suggested title, collection label, technical fields, manual checks, the base torrent and up to nine distinct captures from the job's screenshot manifest. For packs the review can also use episode captures from `FILE_*` groups. It rejects invalid or incorrectly sized images and deduplicates by decoded pixels. Screenshot names are relative to the job's `screenshots` folder. A null subtitle field means unknown. The tool avoids guessing RAW from missing subtitle data. Check the full English MediaInfo report for completeness and personal paths before sharing.
 

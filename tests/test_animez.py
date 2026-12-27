@@ -33,7 +33,7 @@ from src.meta import Meta
 from src.torrent_clients import qbittorrent
 from src.torrent_manifest import TorrentManifest
 from src.trackerhandle import recheck_dupes_after_wait
-from src.trackers.animez import main, prepare, verify
+from src.trackers.animez import classify_video, main, prepare, verify
 from src.trackers.AVISTAZ.animez import AnimeZ, AnimeZFormValues, AnimeZSelection, AnimeZTracker, AnimeZUploadError
 from src.trackersetup import http_trackers, tracker_class_map
 from src.uphelper import UploadHelper
@@ -1904,6 +1904,188 @@ def test_complete_cannot_cover_only_part_of_the_entry(job, start, end, count):
     pack(job, start, end)
     with pytest.raises(ValueError, match="entire catalog"):
         prepare(job, complete=True, episode_count=count, **RECORD)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["yes", "no", "unattended", "confirmed", "declined"])
+async def test_animez_half_episode_pack(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, decision):
+    _, requests, replies, _ = animez_transport
+    native_job.tv_pack, native_job.season, native_job.episode = True, "S01", ""
+    native_catalog["animes"][0].update(status="finished", episode_count=13, title_anidb="Elfen Lied")
+    native_catalog["torrents"] = []
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    (job / "BASE.torrent").unlink()
+    special = "Elfen.Lied.S01E10.5.Interlude.1080p.BluRay.DDP5.1.x265-release.mkv"
+    native_job.filelist = [
+        "Elfen.Lied.S01E01.A.Chance.Encounter.Begegnung.1080p.BluRay.DDP5.1.x265-release.mkv",
+        *(f"Elfen.Lied.S01E{n:02d}.Episode.Title.1080p.BluRay.DDP5.1.x265-release.mkv" for n in range(2, 13)),
+        "Elfen.Lied.S01E13.No.Return.Erleuchtung.1080p.BluRay.DDP5.1.x265-release.mkv",
+        special,
+    ]
+    native_job.unattended = decision in {"unattended", "confirmed"}
+    if decision == "confirmed":
+        native_job.answers["animez.specials"] = "yes"
+        native_job.manual_answers["animez.episodes"] = "13"
+    if decision == "declined":
+        native_job.answers["animez.specials"] = "no"
+    ask_range = Mock(side_effect=AssertionError("The range is known from the 13 regular files"))
+    ask_special = Mock(return_value=decision == "yes")
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", ask_range)
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", ask_special)
+    name = await native_tracker.get_name(native_job)
+    assert name == "Elfen Lied + Specials (2026) [Group]"
+    assert native_job.animez_review["episodes"] == "01-13"
+    assert native_job.animez_review["collection"] == "Complete"
+    info = {key: value for key, value in INFO.items() if key != b"length"}
+    info.update({b"name": b"Elfen.Lied.S01", b"files": [{b"path": [file.encode()], b"length": 6} for file in native_job.filelist]})
+    write(job / "BASE.torrent", info)
+    replies["/torrents/73/download"] = httpx.Response(
+        200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
+    )
+    reviewed = await native_tracker._review(job, native_job, native_job.animez_review["selection"])
+    assert reviewed["files"]["specials"] == [special]
+    assert len(reviewed["files"]["episodes"]) == 13
+    approved = decision in {"yes", "confirmed"}
+    assert await native_tracker.upload(native_job) is approved
+    ask_range.assert_not_called()
+    if native_job.unattended or decision == "declined":
+        ask_special.assert_not_called()
+    else:
+        ask_special.assert_called_once()
+        assert "10.5" in ask_special.call_args.args[0]
+    if approved:
+        publish = parse_qs(requests[-2].content.decode())
+        assert publish["name"] == [name]
+        assert (publish["episode_start"], publish["episode_end"], publish["collection_type"]) == (["1"], ["13"], ["complete"])
+    else:
+        assert all(request.method == "GET" for request in requests)
+        assert "10.5" in native_job.tracker_status["ANIMEZ"]["status_message"]
+
+
+@pytest.mark.parametrize("label", ["S01E10.5", "E10.5", "Episode 10.5", "10.5", "Example - 10.5v2", "Example [E10.5]"])
+def test_animez_half_episode_is_not_a_duplicate_of_episode_ten(label):
+    assert classify_video(f"{label}.mkv")[0] == "specials"
+    assert classify_video("Elfen.Lied.S01E10.Title.1080p.BluRay.DDP5.1.x265-release.mkv") == ("episodes", 1, 10)
+
+
+def test_animez_half_episode_does_not_replace_missing_regular_episode(job):
+    update(job, season="S01", tv_pack=True, episode="")
+    pack(job, 1, 12, "Example.S01E10.5.mkv")
+    with pytest.raises(ValueError, match="12 regular videos"):
+        prepare(job, episodes="01-13", specials=True, **RECORD)
+
+
+def test_animez_manual_pack_keeps_half_episode_separate(job):
+    update(job, season="S01", tv_pack=True, episode="")
+    pack(job, 1, 13, "Example.S01E10.5.mkv")
+    with pytest.raises(ValueError, match="same AniDB entry"):
+        prepare(job, episodes="13", **RECORD)
+    review = prepare(job, episodes="13", specials=True, **RECORD)
+    assert review["episodes"] == "01-13"
+    assert review["files"]["specials"] == ["Example.S01E10.5.mkv"]
+
+
+@pytest.mark.asyncio
+async def test_animez_invalid_pack_answers_are_correctable_at_the_prompt(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    _, _, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode = True, ""
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    (job / "BASE.torrent").unlink()
+    prompt = Mock(side_effect=["0", "1", "E13", "13-01", "14-26"])
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", prompt)
+    await native_tracker.get_name(native_job)
+    assert native_job.manual_answers["animez.episodes"] == "14-26"
+    assert native_job.animez_review["episodes"] == "14-26"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["prompt", "saved", "cli"])
+async def test_animez_pack_count_survives_confirmation(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, source):
+    _, requests, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode = True, ""
+    native_catalog["animes"][0].update(status="finished", episode_count=13)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    # Confirmation normally runs before hashing. There is no torrent to inspect yet.
+    (job / "BASE.torrent").unlink()
+    if source == "saved":
+        native_job.manual_answers["animez.episodes"] = "13"
+    if source == "cli":
+        native_job.answers["animez.episodes"] = "13"
+    prompt = Mock(return_value="13")
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", prompt)
+    assert await native_tracker.get_name(native_job) == "Example (2026) [Group]"
+    assert native_job.animez_review["selection"]["episodes"] == "01-13"
+    if source == "prompt":
+        assert native_job.manual_answers["animez.episodes"] == "01-13"
+    assert (await native_tracker.get_payload_preview(native_job)).name == "Example (2026) [Group]"
+    pack(job, 1, 13)
+    info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+    replies["/torrents/73/download"] = httpx.Response(
+        200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
+    )
+    assert await native_tracker.upload(native_job)
+    assert prompt.call_count == (1 if source == "prompt" else 0)
+    publish = parse_qs(requests[-2].content.decode())
+    assert (publish["episode_start"], publish["episode_end"], publish["collection_type"]) == (["1"], ["13"], ["complete"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "Example [S02E{n:02d}] [1080p]",
+        "[Team] Example Ep{n:02d} [BD 1080p]",
+        "Example Episode {n:02d}",
+        "Example {n:02d} (1080p)",
+        "Example [{n:02d}] [1080p]",
+        "{n:02d} - Title",
+        "Example 2x{n:02d}",
+        "Example - {n:02d}v2 [1080p]",
+    ],
+)
+async def test_animez_pack_infers_before_hashing_and_checks_the_same_labels_at_upload(job, native_job, native_tracker, native_catalog, animez_transport, pattern):
+    _, _, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode, native_job.unattended = True, "", True
+    native_catalog["animes"][0].update(status="finished", episode_count=13)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    (job / "BASE.torrent").unlink()
+    native_job.filelist = [pattern.format(n=n) + ".mkv" for n in range(13, 0, -1)]
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Example (2026) [Group]"
+    assert native_job.animez_review["episodes"] == "01-13"
+    info = {key: value for key, value in INFO.items() if key != b"length"}
+    info.update({b"name": b"Example", b"files": [{b"path": [name.encode()], b"length": 6} for name in native_job.filelist]})
+    write(job / "BASE.torrent", info)
+    review = await native_tracker._review(job, native_job, native_job.animez_review["selection"])
+    assert not review["unresolved"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["", "13"])
+async def test_animez_pack_detects_later_batch_from_base_torrent(job, native_job, native_tracker, native_catalog, animez_transport, answer):
+    _, _, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode, native_job.unattended = True, "", True
+    native_job.manual_answers["animez.episodes"] = answer
+    native_catalog["animes"][0].update(status="finished", episode_count=26)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    pack(job, 14, 26)
+    await native_tracker.get_payload_preview(native_job)
+    assert native_job.animez_review["episodes"] == "14-26"
+    assert native_job.animez_review["collection"] == "Batch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files", [[], ["First", "Second"], ["E01", "E03"], ["E01", "E01v2"], ["S01E01", "S02E02"], ["E01", "E02-E03"]])
+async def test_animez_pack_never_infers_from_catalog_count_alone(job, native_job, native_tracker, native_catalog, animez_transport, files):
+    _, _, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode, native_job.unattended = True, "", True
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    (job / "BASE.torrent").unlink()
+    native_job.filelist = [f"Example {name}.mkv" for name in files]
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name.startswith("[Provisional]")
+    assert not native_job.animez_review
 
 
 @pytest.mark.asyncio
