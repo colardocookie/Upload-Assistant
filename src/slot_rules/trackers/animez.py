@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 from typing import Any, cast
 
-from src.animez_labels import episode_ranges, release_group
+from src.animez_labels import episode_ranges, mask_series_title, release_group
 from src.dupe_checking import DupeEntry, DupeInput
 from src.meta import Meta
 from src.slot_rules.models import SlotDecision, Verdict
@@ -43,14 +43,14 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     # evidence(). No catalog text field proves coverage with just a number.
     title = _label(row.get("title"))
     keep_title = False
-    for label in (row.get("name"), row.get("title"), row.get("release_name")):
+    for label in (row.get("name"), row.get("release_name"), row.get("title")):
         if not isinstance(label, str):
             continue
-        # A confirmed numeric title in "86 - 02" is not a range endpoint.
-        # Require a boundary so "8" cannot suppress a reversed "86 - 02".
-        if title and title[-1].isdigit() and label.startswith(title) and re.match(r"[\s_[(]", label[len(title) :]):
+        if keep_title and label == title:
+            continue
+        if title and title[-1].isdigit() and (masked := mask_series_title(label, title)):
             keep_title |= label == name
-            label = "Title" + label[len(title) :]
+            label = masked
         for coverage in episode_ranges(label, allow_isolated_number=False):
             if coverage is None:
                 uncertain = True

@@ -3,7 +3,11 @@
 import re
 from collections.abc import Iterator
 
-_DASH = r"[-\u2010-\u2015\u2212~\uff5e\u301c]"
+_PUNCTUATION = str.maketrans(
+    "\u3010\u3011\uff3b\uff3d\u300c\u300d\u300e\u300f\u3014\u3015\u3008\u3009\u300a\u300b\uff08\uff09\uff0b\uff06\uff0c\uff0d\uff5e\uff1a",
+    "[][][][][][][]()+&,-~:",
+)
+_DASH = r"[-\u2010-\u2015\u2212~\u301c]"
 _SPACED_DASH = rf"\s+{_DASH}\s+"
 _RANGE_SEPARATOR = rf"(?:{_DASH}|(?:to|through|thru)(?=\s|E|\d|$))"
 _YEAR = r"(?:19|20)\d{2}(?!\d)"
@@ -21,25 +25,24 @@ _MEDIA_TAG = (
 _TRAILING_TAGS = rf"(?=(?:\s*(?:\[[^\[\]]*\]|\([^()]*\)|(?>{_MEDIA_TAG})))*\s*$)"
 _YEAR_RANGE = rf"{_YEAR}\s*{_RANGE_SEPARATOR}\s*(?:{_YEAR}|\d{{2}})"
 _TECHNICAL = re.compile(
-    rf"\(\s*(?:\d{{4}}|{_YEAR_RANGE})\s*\)|\[\s*(?:\d{{4}}|{_YEAR_RANGE}|[a-f0-9]{{8}}|v\d+)\s*\]"
+    rf"\(\s*(?:{_YEAR}|{_YEAR_RANGE})\s*\)|\[\s*(?:{_YEAR}|{_YEAR_RANGE}|[a-f0-9]{{8}}|v\d+)\s*\]"
     rf"|{_MEDIA_TAG}(?P<group>-[a-z][a-z0-9._-]*{_TRAILING_TAGS})?",
     re.I,
 )
 _EPISODE_NAME = r"(?:Episodes?|Eps?)"
-_EPISODE_WORD = rf"(?:{_EPISODE_NAME}|E)(?![a-z])"
-_EPISODE_PREFIX = rf"{_EPISODE_WORD}[._\s#:\uff1a]*"
+_EPISODE_WORD = rf"(?:{_EPISODE_NAME}|E|\u7b2c)(?![a-z])"
+_EPISODE_PREFIX = rf"{_EPISODE_WORD}[._\s#:]*"
 _EPISODE_NUMBER = r"\d{1,6}"
 _EPISODE_SUFFIX = r"(?:END|FIN(?:AL)?|\u8a71|\u96c6)"
 _TOKEN_END = rf"(?=$|[\W_]|{_RANGE_SEPARATOR})"
 _EPISODE_FIELD = re.compile(rf"(?<![a-z0-9]){_EPISODE_NAME}(?![a-z0-9])", re.I)
-_FIELD_VALUE = re.compile(
-    r"\s*(?:[^\w\s]|_|\d|(?:all|complete|specials?|unknown|tba|tbd|tbc|pending|not\s+available|coming\s+soon|to\s+be\s+announced|full\s+series)(?![a-z0-9])"
-    r"|\w+\s*(?:$|[^\w\s])|$)",
-    re.I,
+_TITLE_PHRASE = re.compile(
+    r"(?:Episode\s+of|^Episodes\s+(?:in|of))\s+"
+    r"(?!(?i:not|to|tba|tbc|tbd|unknown|all|complete|pending|unavailable|missing|coming|ongoing|specials?)\b)[A-Z]\w*"
 )
 _NUMERIC_FIELD = re.compile(rf"{_EPISODE_PREFIX}{_EPISODE_NUMBER}(?:v\d+)?{_EPISODE_SUFFIX}?(?!\.\d){_TOKEN_END}", re.I)
-_TEXT_TAG = re.compile(r"\[([a-z0-9 ._'-]*)\]", re.I)
-_TAG_COVERAGE = re.compile(rf"(?<![a-z0-9])(?:{_EPISODE_PREFIX}|Seasons?|[Sxv])?\d", re.I)
+_TEXT_TAG = re.compile(r"\[\s*([a-z][a-z0-9 ._'-]*)\]", re.I)
+_EMBEDDED_COVERAGE = re.compile(rf"(?<![a-z0-9])(?:{_EPISODE_PREFIX}-?|Seasons?[ ._-]*|[Sxv])\d|(?<![a-z0-9-])\d|-\d+[a-z]", re.I)
 _TEXT_WRAPPER = re.compile(r"\([^()\d]*\)|\[[^\[\]\d]*\]")
 _RANGE_BEFORE_TAG = re.compile(rf"\d\s*{_RANGE_SEPARATOR}\s*$", re.I)
 _RELEASE_TAG = re.compile(
@@ -52,10 +55,15 @@ _RELEASE_TAG = re.compile(
 def release_group(label: str) -> str | None:
     """Infer ownership only when all plausible group tags agree."""
     group = None
-    for tag in re.finditer(r"\[([^\[\]]+)\]", label):
+    for tag in re.finditer(r"\[([^\[\]]+)\]", label.translate(_PUNCTUATION)):
         candidate = tag[1].strip()
         remaining = _RELEASE_TAG.sub(" ", _TECHNICAL.sub(" ", tag[0]))
-        if not any(char.isalnum() for char in remaining) or _TAG_COVERAGE.search(remaining) or _EPISODE_FIELD.search(remaining):
+        if not any(char.isalnum() for char in remaining):
+            continue
+        # A numeric fragment in a name like Team-2 does not establish coverage.
+        if candidate.isdecimal() or _EPISODE_LABEL.fullmatch(candidate) or _SEASON_LABEL.fullmatch(candidate):
+            continue
+        if (season := _SEASON_LABEL.match(candidate)) and _SEASON_CONTINUATION.fullmatch(candidate, season.end()):
             continue
         if group is None:
             group = candidate
@@ -65,16 +73,18 @@ def release_group(label: str) -> str | None:
 
 
 def _unresolved_field(label: str) -> bool:
-    # Inspect wrappers before metadata stripping. Unwrapped singular words
-    # can also be prose ("The Episode of Dawn"), as can "Episodes in Time".
+    # Inspect wrappers before metadata stripping. Only allow clear title
+    # phrases such as "The Episode of Dawn" or "Episodes in Time".
     for field in _EPISODE_FIELD.finditer(label):
         if _NUMERIC_FIELD.match(label, field.start()):
             continue
-        if label[: field.start()].rstrip().endswith(("[", "(")) or _FIELD_VALUE.match(label, field.end()):
-            return True
-        if field[0].lower().endswith("s") and not (field.start() == 0 and re.match(r"Episodes\s+(?:in|of)\s+[A-Z]\w*(?=\s*(?:$|[\[(]))", label)):
+        if label[: field.start()].rstrip().endswith(("[", "(")) or not _TITLE_PHRASE.match(label, field.start()):
             return True
     return False
+
+
+def _contains_coverage(tag: str) -> bool:
+    return bool(_EMBEDDED_COVERAGE.search(tag) or _NUMERIC_RANGE.search(tag))
 
 
 def _without_metadata(label: str) -> str:
@@ -93,11 +103,11 @@ def _without_metadata(label: str) -> str:
         if tag[0][0].isdigit() and _RANGE_BEFORE_TAG.search(gap):
             parts.append(tag[0])
         else:
-            parts.append(tag["group"] if tag["group"] and _TAG_COVERAGE.search(tag["group"]) else " ")
+            parts.append(tag["group"] if tag["group"] and _contains_coverage(tag["group"]) else " ")
         start = tag.end()
     parts.append(label[start:])
     label = "".join(parts)
-    label = _TEXT_TAG.sub(lambda tag: tag[0] if _TAG_COVERAGE.search(tag[1]) else " ", label)
+    label = _TEXT_TAG.sub(lambda tag: tag[0] if _contains_coverage(tag[1]) else " ", label)
     # Remove nested language and media wrappers inside out. Any remaining
     # number may still indicate an episode or season.
     while True:
@@ -111,12 +121,14 @@ _ISOLATED_EPISODE = re.compile(rf"(?!{_YEAR})({_EPISODE_NUMBER})(?:v\d+)?", re.I
 # A compact separator can end a season prefix, as in "S01to02-04".
 _BARE_START = rf"(?:(?<![a-z0-9])|(?<=[^a-z]to)|(?<=[^a-z]thru)|(?<=[^a-z]through))(?!{_YEAR})"
 _RANGE_JOIN = rf"\s*{_RANGE_SEPARATOR}\s*(?:{_EPISODE_PREFIX}|(?!{_YEAR}))"
-_RANGE_START = rf"(?:{_EPISODE_PREFIX})?{_EPISODE_NUMBER}(?:v\d+)?{_RANGE_JOIN}\d"
+_RANGE_START = rf"(?:{_EPISODE_PREFIX})?{_EPISODE_NUMBER}(?:v\d+)?{_EPISODE_SUFFIX}?{_RANGE_JOIN}\d"
+# Leave four-digit non-years such as [0004] wrapped for manual review.
+_BRACKETED_RANGE = re.compile(rf"\[\s*(\d{{1,3}})\s*\]\s*({_RANGE_SEPARATOR})\s*\[\s*(\d{{1,3}})\s*\]", re.I)
 _SEASON_PREFIX = r"(?:S|Season(?:[ ._]*|-))"
 _SEASON_NUMBER = r"\d{1,3}(?:v\d+)?"
 _ORDINAL_SEASON = r"(?P<ordinal>\d{1,3})(?:st|nd|rd|th)[ ._-]*Season"
 _SEASON_HEADING = re.compile(
-    rf"(?<![a-z0-9])(?:{_ORDINAL_SEASON}(?={_SPACED_DASH})"
+    rf"(?<![a-z0-9])(?:{_ORDINAL_SEASON}"
     rf"|{_SEASON_NUMBER}\s*{_RANGE_SEPARATOR}\s*{_SEASON_NUMBER}\s+Seasons\b"
     rf"|(?P<heading>Seasons?){_SPACED_DASH}(?=[(\[]?\d))",
     re.I,
@@ -130,21 +142,49 @@ _TITLE_DELIMITER = re.compile(rf"(?<![\d\s]){_SPACED_DASH}$")
 # the heading. Otherwise match the entire pair before considering singles.
 _EPISODE_LABEL = re.compile(
     rf"(?P<season>{_SEASON_START})"
+    rf"|(?P<year>(?<![a-z0-9]){_YEAR}(?=$|[\W_]))"
     rf"|(?P<heading>{_BARE_START}{_EPISODE_NUMBER}(?:v\d+)?)(?={_SPACED_DASH}{_RANGE_START})"
     rf"|(?:(?P<explicit>{_EXPLICIT_START}{_EPISODE_PREFIX}|(?<![a-z0-9])\d{{1,3}}x)|{_BARE_START})"
-    rf"(?P<first>{_EPISODE_NUMBER})(?:v\d+)?"
+    rf"(?P<first>{_EPISODE_NUMBER})(?:v\d+)?(?P<suffix>{_EPISODE_SUFFIX})?"
     rf"(?:{_RANGE_JOIN}(?P<last>{_EPISODE_NUMBER})(?:v\d+)?{_EPISODE_SUFFIX}?(?=$|[\W_])"
-    rf"|{_EPISODE_SUFFIX}?(?=$|[\W_]|[a-z]+\d))"
+    rf"|(?=$|[\W_]|[a-z]+\d))"
     rf"|{_EXPLICIT_START}{_EPISODE_WORD}(?=\D*\d)",
     re.I,
 )
 _CONTINUATION = re.compile(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|\+(?!\s*(?:Specials|Extras)\b)|through\b|thru\b)", re.I)
 # Look ahead so overlapping pairs in "S01-02-04..." are checked independently.
-_NUMERIC_RANGE = re.compile(rf"(?<!\d)(?!{_YEAR})\d+(?:v\d+)?(?={_RANGE_JOIN}\d)", re.I)
+_NUMERIC_RANGE = re.compile(rf"(?<!\d)(?!{_YEAR})\d+(?:v\d+)?{_EPISODE_SUFFIX}?(?={_RANGE_JOIN}\d)", re.I)
+_LEADING_TAGS = re.compile(r"\s*(?:(?:\[[^\[\]]*\]|\([^()]*\))\s*)*")
+
+
+def mask_series_title(label: str, title: str) -> str | None:
+    """Mask only an unmarked title number, preserving all other evidence."""
+    label = label.translate(_PUNCTUATION)
+    title = title.translate(_PUNCTUATION)
+    prefix = _LEADING_TAGS.match(label)
+    start = prefix.end() if prefix else 0
+    end = start + len(title)
+    # Neither a partial match ("8" in "86") nor a compact range ("86-02")
+    # proves that the first number belongs to the title.
+    if not label.startswith(title, start) or not re.match(r"[\s_[(]", label[end:]):
+        return None
+    # A catalog title may itself be a release label ("Example - 04",
+    # "Episode 04", "Example 06-02"). Do not hide those episodes.
+    for token in _EPISODE_LABEL.finditer(title):
+        if (
+            token.end() == len(title)
+            and (token["first"] or token["year"])
+            and not token["explicit"]
+            and not token["last"]
+            and not _TITLE_DELIMITER.search(title[: token.start()])
+        ):
+            return label[: start + token.start()] + "Title" + label[end:]
+    return None
 
 
 def episode_ranges(label: str, *, allow_isolated_number: bool = True) -> Iterator[tuple[int, int, bool] | None]:
     """Yield ranges with a continuation flag, or None for unresolved episode text."""
+    label = label.translate(_PUNCTUATION)
     # Stripping a year or group can leave just a numeric title such as "86".
     if allow_isolated_number and (isolated := _ISOLATED_EPISODE.fullmatch(label.strip())):
         number = int(isolated[1])
@@ -157,11 +197,17 @@ def episode_ranges(label: str, *, allow_isolated_number: bool = True) -> Iterato
     # "2nd Season" and "1-2 Seasons" but keep their following episode dash.
     label = _without_metadata(label).strip()
     label = _SEASON_HEADING.sub(r"\g<heading> ", label)
+    label = _BRACKETED_RANGE.sub(r"\1 \2 \3", label)
+    # A partial or unknown numeric format must never silently disappear.
+    # Track digits independently of range starts, including between matches.
+    digits = {index for index, char in enumerate(label) if char.isdecimal()}
     unparsed = {pair.start() for pair in _NUMERIC_RANGE.finditer(label)}
+    has_episode = False
     for episode in _EPISODE_LABEL.finditer(label):
+        digits.difference_update(range(*episode.span()))
         if episode["season"] or episode["heading"]:
             unparsed.difference_update(range(*episode.span()))
-        if episode["season"]:
+        if episode["season"] or episode["year"]:
             continue
         before = label[: episode.start()]
         if episode["heading"]:
@@ -170,7 +216,8 @@ def episode_ranges(label: str, *, allow_isolated_number: bool = True) -> Iterato
             continue
         first, last = episode["first"], episode["last"]
         if first is None:
-            yield None
+            if not _TITLE_PHRASE.match(label, episode.start()):
+                yield None
             continue
         if last:
             unparsed.discard(episode.start("first"))
@@ -178,7 +225,7 @@ def episode_ranges(label: str, *, allow_isolated_number: bool = True) -> Iterato
             # The other endpoint failed its boundary check. Never substitute
             # the first operand as an isolated episode for the malformed pair.
             continue
-        if not last and not episode["explicit"]:
+        if not last and not episode["explicit"] and episode["suffix"] not in ("\u8a71", "\u96c6"):
             if prior := _PRIOR_HEADING.search(before):
                 if not prior["season"]:
                     continue
@@ -192,10 +239,15 @@ def episode_ranges(label: str, *, allow_isolated_number: bool = True) -> Iterato
                     yield None
                 continue
             if not _TITLE_DELIMITER.search(before):
+                # A leading number may be a series title. An extra operand
+                # after a plus is already covered by the continuation flag.
+                if before.strip() and not (has_episode and before.rstrip().endswith("+")):
+                    yield None
                 continue
         tail = label[episode.end() :]
+        has_episode = True
         yield int(first), int(last or first), bool(_CONTINUATION.match(tail) or re.search(r"\d", tail))
-    if unparsed:
+    if unparsed or digits:
         yield None
 
 
@@ -205,7 +257,7 @@ _SEASON_LABEL = re.compile(
     rf"|Seasons?)(?:v\d+)?{_TOKEN_END}",
     re.I,
 )
-_SEASON_CONTINUATION = re.compile(rf"[\s._\])]*(?:{_DASH}|[,&+]|to|through|thru|and\b)[\s._\[(]*(?:{_SEASON_PREFIX})?\d{{1,3}}(?:v\d+)?(?=[\W_]|$)", re.I)
+_SEASON_CONTINUATION = re.compile(rf"[\s._\])]*(?:{_DASH}|[,:&+]|to|through|thru|and\b)[\s._\[(]*(?:{_SEASON_PREFIX})?\d{{1,3}}(?:v\d+)?(?=[\W_]|$)", re.I)
 
 
 def _season_suffix(suffix: str) -> str:
@@ -232,6 +284,7 @@ def _season_suffix(suffix: str) -> str:
 
 def season_labels(component: str, *, filename: bool) -> Iterator[int | None]:
     """Yield explicit seasons and flag ambiguous or multi-season labels with None."""
+    component = component.translate(_PUNCTUATION)
     for label in _SEASON_LABEL.finditer(component):
         value = label["ordinal"] or label["number"]
         yield int(value) if value else None
