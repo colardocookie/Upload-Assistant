@@ -43,34 +43,44 @@ class PathAwareEncoder(json.JSONEncoder):
 # An HTTP request line can contain just the path. Require a standalone
 # leading slash and a second segment in that case. Query-only relative
 # requests are handled by _PRIVATE_QUERY so their parameter names survive.
-_PATH_SEGMENT = r"""[^/\s"'<>?#\[`|]+"""
-_ORIGIN = r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[`|]*@)?(?P<host>\[[\da-f:.]+\](?::\d+)?|[^/\s"'<>?#\[\]`|]+)"""
+_PATH_SEGMENT = r"""[^/\s"'<>?#\[\]`|]+"""
+_ORIGIN = r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[\]`|]*@)?(?P<host>\[[\da-f:.]+\](?::\d+)?|[^/\s"'<>?#\[\]`|]+)"""
 _RELATIVE = r"""(?:^|(?<=[\s"'<>(){}\[\],;:=`|*]))""" rf"(?=/{_PATH_SEGMENT}/)"
 # A period or Markdown emphasis can close a sentence or wrapper, but
 # cannot split a filename or identifier such as announce.py or announce_url.
-_ENDPOINT_END = r"""(?=[/?#]|(?:[.!:]+|__?|~~)?(?:[\s"'<>()\]},;`|*]|\[[a-z#/@][^\[\]\n]*\]|$))"""
+_SENTENCE_PUNCTUATION = ".!:\u2026\u3002\u3001\uff01\uff1f\uff0c\uff1a\uff1b\u2019\u201d"
+_ENDPOINT_END = rf"""(?=[/?#]|(?:[{_SENTENCE_PUNCTUATION}]+|__?|~~)?(?:[\s"'<>()\]}},;`|*]|\[[a-z#/@][^\[\]\n]*\]|$))"""
 _ANNOUNCE_PATH = re.compile(
     rf"""(?:{_ORIGIN}|{_RELATIVE})/(?:{_PATH_SEGMENT}/)*announce(?:\.php)?{_ENDPOINT_END}"""
-    r"""(?:[/?#][^\s"'<>\[`|]*)?""",
+    r"""(?:[/?#][^\s"'<>\[\]`|]*)?""",
     re.I,
 )
-_PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[`|]+""", re.I)
+_PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[\]`|]+""", re.I)
+_RICH_LINK = re.compile(r"(\[link=[^\[\]\r\n]*\])", re.I)
 
 
 def redact_announces(text: str) -> str:
+    if "[link=" not in text.lower():
+        return _redact_urls(text, "[REDACTED]")
+    # The captured opening tags occupy the odd positions. Brackets in a
+    # replacement there would close the tag before its visible text.
+    return "".join(_redact_urls(part, "REDACTED" if index % 2 else "[REDACTED]") for index, part in enumerate(_RICH_LINK.split(text)))
+
+
+def _redact_urls(text: str, placeholder: str) -> str:
     def replace(match: re.Match[str]) -> str:
         origin = f"{match['scheme']}://{match['host']}" if match["scheme"] else ""
         # Underscores, stars and tildes can also occur inside a credential.
         # Preserve only trailing markup, never split the token at them.
         path = match[0]
-        trailing = path[len(path.rstrip(")]},.;:!*_~")) :]
-        return origin + "/[REDACTED]" + trailing
+        trailing = path[len(path.rstrip(")]},;*_~" + _SENTENCE_PUNCTUATION)) :]
+        return origin + "/" + placeholder + trailing
 
     if "announce" in text.lower():
         text = _ANNOUNCE_PATH.sub(replace, text)
     # A named query parameter is explicit even when only a relative URL was logged.
     if "?" in text or "&" in text:
-        text = _PRIVATE_QUERY.sub(r"\1[REDACTED]", text)
+        text = _PRIVATE_QUERY.sub(rf"\1{placeholder}", text)
     return text
 
 
