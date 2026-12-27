@@ -23,7 +23,7 @@ from src.cookie_auth import CookieValidator
 from src.description_review import load_review
 from src.dupe_checking import DupeEntry
 from src.exceptions import TrackerRuleError
-from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer
+from src.manual_input import Question, ask, choices_from, is_interactive, parse_answer, split_list
 from src.meta import Meta
 from src.slot_rules.profile import language_code
 from src.slot_rules.trackers.animez import AnimeZEntry, conflicts, evidence, merge_evidence
@@ -34,6 +34,7 @@ from src.trackers.animez import (
     VIDEO_EXTENSIONS,
     AnimeZReleaseReview,
     MissingScreenshotsError,
+    detected_subtitles,
     half_episode,
     language_tags,
     main_audio_languages,
@@ -70,6 +71,7 @@ class AnimeZFormValues:
     format_value: str | None = None
     languages_key: str = "languages[]"
     subtitles_key: str = "subtitles[]"
+    subtitles_deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,7 +151,7 @@ def _parse_form(form: Tag, token: str) -> AnimeZUploadForm:
                 text = option.get_text(strip=True)
                 value = raw_value.strip() if isinstance(raw_value, str) else text
                 if value:
-                    parsed_options[value] = text or value
+                    parsed_options[value] = str(option.get("label") or "").strip() or text or value
             options[key] = parsed_options
         elif str(control.get("type", "")).strip().lower() == "radio":
             raw_value = control.get("value")
@@ -164,6 +166,9 @@ def _parse_form(form: Tag, token: str) -> AnimeZUploadForm:
 
 
 def _control(form: AnimeZUploadForm, names: tuple[str, ...]) -> str:
+    for name in names:
+        if form.options.get(name):
+            return name
     return next((name for name in names if name in form.controls or name in form.options), names[0])
 
 
@@ -202,7 +207,7 @@ def _validate_form_values(review: AnimeZReleaseReview, fields: AnimeZFormValues,
         raise AnimeZUploadError(str(error), torrent_id) from None
     if not audio or None in audio or (effective - {"RAW"}) != (reviewed - {"RAW"}):
         raise AnimeZUploadError("The selected audio conflicts with the reviewed language tags. Review the release again", torrent_id)
-    if (torrent_id is not None or sub_options) and (checks or effective != reviewed):
+    if (torrent_id is not None or (sub_options and not fields.subtitles_deferred)) and (checks or effective != reviewed):
         raise AnimeZUploadError("The selected audio or subtitles conflict with the reviewed RAW or audio tags. Review the release again", torrent_id)
 
 
@@ -847,30 +852,49 @@ async def _language_ids(
     for value, title in options.items():
         if code := _language_key(title):
             codes.setdefault(code, []).append(int(value))
-    source = meta.subtitle_languages if subtitle else main_audio_languages(meta, _report_path(meta))
-    strings = [source] if isinstance(source, str) else source or []
-    languages = [word.strip() for item in strings for word in item.split(",") if word.strip()]
-    if subtitle and meta.hardcoded_subs and meta.hardcoded_subs_language:
-        languages.append(meta.hardcoded_subs_language)
-    if _answer(meta, key) is None:
-        if subtitle and not languages and source is not None and not meta.hardcoded_subs:
+    if subtitle:
+        source = detected_subtitles(meta, _report_path(meta))
+        languages = source or []
+    else:
+        source = main_audio_languages(meta, _report_path(meta))
+        strings = [source] if isinstance(source, str) else source or []
+        languages = [word.strip() for item in strings for word in item.split(",") if word.strip()]
+    answer = _answer(meta, key)
+    if answer is None:
+        if subtitle and source is None:
+            raise AnimeZUploadError("AnimeZ needs confirmed subtitle languages. MediaInfo did not identify the subtitle tracks.")
+        if subtitle and not languages:
             return (), False
-        matches = [codes.get(_language_key(value) or "", []) for value in languages]
+        matches: list[list[int]] = []
+        for value in languages:
+            ids = codes.get(_language_key(value) or "", [])
+            if subtitle and not ids and (base := language_code(value)):
+                # A generic option covers variants the editor does not list separately.
+                # Never substitute a different territory or script.
+                ids = codes.get(_language_key(base) or "", [])
+            matches.append(ids)
         if matches and all(len(ids) == 1 for ids in matches):
             return tuple(dict.fromkeys(ids[0] for ids in matches)), False
-        if defer_if_missing_options and not options:
+        if defer_if_missing_options and (subtitle or not options):
             return (), True
-    answer = await ask(
-        meta,
-        Question(
-            key,
-            "list",
-            f"Enter the AnimeZ IDs for {label}, comma separated",
-            hint="Detected: " + ", ".join(languages) + ". Known IDs: " + ", ".join(f"{title}={value}" for value, title in options.items())[:240],
-            tracker="ANIMEZ",
-            empty_ok=subtitle,
-        ),
-    )
+        if subtitle:
+            unresolved = ", ".join(value for value, ids in zip(languages, matches, strict=True) if len(ids) != 1)
+            raise AnimeZUploadError(f"AnimeZ needs confirmed subtitle languages. No unique editor match for {unresolved}.")
+    if subtitle:
+        # Explicit IDs remain supported, but never ask the uploader to look them up.
+        if isinstance(answer, str):
+            answer = split_list(answer)
+    else:
+        answer = await ask(
+            meta,
+            Question(
+                key,
+                "list",
+                "Enter the AnimeZ IDs for audio languages, comma separated",
+                hint="Detected: " + ", ".join(languages) + ". Known IDs: " + ", ".join(f"{title}={value}" for value, title in options.items())[:240],
+                tracker="ANIMEZ",
+            ),
+        )
     if not isinstance(answer, list):
         raise AnimeZUploadError(f"AnimeZ needs confirmed {label} before upload")
     values = cast(list[str], answer)
@@ -1236,7 +1260,7 @@ class AnimeZTracker:
                 "resolution": _answer(meta, "animez.resolution") or meta.resolution,
                 "rip_type": _answer(meta, "animez.rip_type") or _rip_type(meta),
                 "audio": _answer(meta, "animez.languages") or main_audio_languages(meta, _report_path(meta)),
-                "subtitles": _answer(meta, "animez.subtitles") if _answer(meta, "animez.subtitles") is not None else meta.subtitle_languages,
+                "subtitles": _answer(meta, "animez.subtitles") if _answer(meta, "animez.subtitles") is not None else detected_subtitles(meta, _report_path(meta)),
             }
         )
         return payload_preview.describe(
@@ -1351,13 +1375,14 @@ class AnimeZTracker:
         description = "\n\n".join(text for text in (notes, f"Release group: {group}" if group else "") if text)
         coverage = re.fullmatch(r"E?(\d+)(?:-E?(\d+))?", review["episodes"] or "", re.I)
         languages, _ = await _language_ids(meta, form, subtitle=False, defer_if_missing_options=defer_missing_options)
-        subtitles, _ = await _language_ids(meta, form, subtitle=True, defer_if_missing_options=defer_missing_options)
+        subtitles, subtitles_deferred = await _language_ids(meta, form, subtitle=True, defer_if_missing_options=defer_missing_options)
         return AnimeZFormValues(
             resolution=resolution,
             rip_type=rip,
             collection_type=collection_value,
             languages=languages,
             subtitles=subtitles,
+            subtitles_deferred=subtitles_deferred,
             description=description,
             anonymous=bool(meta.anon or self.settings.get("anon", False)),
             episode_start=int(coverage[1]) if coverage else None,

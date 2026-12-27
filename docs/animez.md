@@ -101,7 +101,9 @@ AniDB dump refreshes share a lock and persisted attempt time across sessions. Th
 
 UA requires six to nine distinct local PNG/JPEG captures. Imported URLs do not count. When possible, UA captures the missing number from the local video, then validates the result again.
 
-Valid explicit language and resolution answers take precedence over inference. Regional and script variants must match the form or be selected by exact option ID. UA checks `[English Dubbed]`, `[Dual Audio]` and `[Multi Audio]` against the selected audio tracks. English subtitles affect `[RAW]` eligibility only. Unknown subtitle data does not imply `[RAW]`. If the selected languages contradict the reviewed title or the format conflicts with the catalog, correct the selection and review the release again.
+UA reads subtitle languages from MediaInfo and fills the draft editor's subtitle IDs automatically. It prefers exact regional and script matches, such as Brazilian Portuguese for `pt-BR`, and uses the general language when the editor only lists that choice. Repeated tracks share one selection. UA treats `enm` as an English alternative when the title identifies English or an English track accompanies it, unless the title explicitly says Middle English. If no unique choice exists, UA stops before publication and names the unresolved language. It never asks for subtitle IDs.
+
+Valid explicit language and resolution answers take precedence over inference. UA checks `[English Dubbed]`, `[Dual Audio]` and `[Multi Audio]` against the selected audio tracks. English subtitles affect `[RAW]` eligibility only. Unknown subtitle data does not imply `[RAW]`. If the selected languages contradict the reviewed title or the format conflicts with the catalog, correct the selection and review the release again.
 
 ### Drafts, recovery and client handoff
 

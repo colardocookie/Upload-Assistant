@@ -13,10 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import anitopy
 import bencodepy
+import langcodes
 from PIL import Image
 from torf import Torrent
 
-from src import screenshot_manifest
+from src import language_names, screenshot_manifest
 from src.animez_labels import season_labels
 from src.meta import Meta
 from src.slot_rules.profile import H264, H265, MPEG2, VC1, codec_from_text, language_code, parse_mediainfo_text
@@ -286,9 +287,55 @@ def main_audio_languages(meta: Meta, report: Path | None = None) -> list[str] | 
     return meta.audio_languages
 
 
+def _subtitle_name(value: str) -> str:
+    """Keep MediaInfo's script and region when expanding language codes."""
+    if (match := re.fullmatch(r"(.+?)\s*\(([A-Z]{2}|\d{3})\)", value)) and (base := language_code(match[1])):
+        value = f"{base}-{match[2]}"
+    if re.fullmatch(r"[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{2,8})*", value):
+        try:
+            return language_names.display_name(langcodes.Language.get(value))
+        except ValueError:
+            pass
+    return value
+
+
+def detected_subtitles(meta: Meta, report: Path | None = None, *, sections: list[tuple[str, dict[str, str]]] | None = None) -> list[str] | None:
+    """Recover full Text track languages before matching the editor's subtitle choices."""
+    if sections is None:
+        sections = _mediainfo_sections(meta, report)
+    tracks = [fields for kind, fields in sections if kind == "text"]
+    if not any(track.get("language") for track in tracks):
+        tracks = [fields for kind, fields in _mediainfo_sections_from_meta(meta) if kind == "text"] or tracks
+    source = meta.subtitle_languages
+    items = [source] if isinstance(source, str) else source or []
+    prepared = [word.strip() for item in items for word in re.split(r",(?![^()]*\))", item) if word.strip()]
+    names: list[str] = []
+    # Some releases tag a second English translation with honorifics as enm.
+    english = any(language_code(value) == "en" for value in prepared) or any(language_code(track.get("language")) == "en" for track in tracks)
+    for track in tracks:
+        value = track.get("language", "")
+        if value.casefold() == "enm":
+            title = track.get("title", "")
+            if not re.search(r"\bMiddle English\b", title, re.I) and (english or re.search(r"\bEnglish\b", title, re.I)):
+                value = "English"
+        if value:
+            names.append(_subtitle_name(value))
+    # Shared prep keeps just the first word, e.g. Portuguese (BR) becomes Portuguese.
+    # Retain additional languages supplied during prep, without adding the shortened duplicates.
+    shortened = {name.split()[0].casefold() for name in names}
+    if english or any(language_code(name) == "en" for name in names):
+        shortened.add("enm")
+    names.extend(_subtitle_name(value) for value in prepared if value.casefold() not in shortened)
+    if meta.hardcoded_subs and meta.hardcoded_subs_language:
+        names.append(_subtitle_name(meta.hardcoded_subs_language))
+    if not names and (source is None or tracks or meta.hardcoded_subs):
+        return None
+    return list(dict.fromkeys(names))
+
+
 def _detected_language_tags(
     meta: Meta,
-    text_languages: list[str | None],
+    sections: list[tuple[str, dict[str, str]]],
     checks: list[str],
     *,
     audio_override: list[str | None] | None = None,
@@ -298,12 +345,10 @@ def _detected_language_tags(
         return {language_code(part.strip()) for item in items for part in item.split(",")}
 
     audio = {language_code(value) for value in audio_override} if audio_override is not None else codes(meta.audio_languages)
-    subs = codes(meta.subtitle_languages) | {language_code(value) for value in text_languages}
+    subtitles = detected_subtitles(meta, sections=sections)
+    subs: set[str | None] = {language_code(value) for value in subtitles} if subtitles is not None else {None}
     if meta.hardcoded_subs:
-        subs.add(language_code(meta.hardcoded_subs_language))
         checks.append("Confirm hardsub eligibility and show hardsubs in screenshots.")
-    if not subs and meta.subtitle_languages is None:
-        subs.add(None)
     return language_tags(audio, subs, language_code(meta.original_language), checks)
 
 
@@ -380,7 +425,7 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
         if require_report:
             raise ValueError("Expected English MediaInfo with General, Video and Audio sections")
         video = videos[0] if videos else {}
-        tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
+        tags = _detected_language_tags(meta, sections, checks)
         raw_codec = video.get("format") or meta.video_codec or meta.video_encode or ""
         codec = codec_from_text(raw_codec)
         depth = re.sub(r"[\s-]*bits?$", "", str(video.get("bit depth") or meta.bit_depth or "").lower())
@@ -445,7 +490,7 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
     if truehd and not ac3:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
     audio_override = [track.get("language") for _, track in main_tracks] if commentary_excluded else None
-    tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks, audio_override=audio_override)
+    tags = _detected_language_tags(meta, sections, checks, audio_override=audio_override)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
     if "HDR10+" in hdr:
         tags.append("HDR10+")
@@ -733,6 +778,7 @@ def _input_stamp(job: Path, meta: Meta, torrent: Path, report: Path) -> str:
     )
     inputs = {key: getattr(meta, key) for key in attributes}
     inputs["audio_measurements"] = list(_audio_measurements(meta).items())
+    inputs["subtitle_tracks"] = [fields for kind, fields in _mediainfo_sections_from_meta(meta) if kind == "text"]
     paths = [torrent, report, job / "screenshot_manifest.json", *screenshot_manifest.files(job.parent.parent, job.name)]
     stamps = []
     for path in paths:
@@ -871,7 +917,7 @@ def prepare(
         "ua_source": meta.source,
         "ua_type": meta.type,
         "audio": meta.audio_languages,
-        "subtitles": meta.subtitle_languages,
+        "subtitles": detected_subtitles(meta, report),
         "original_language": meta.original_language,
         "media_info": report.name,
         "base": torrent.relative_to(job).as_posix(),

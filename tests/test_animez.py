@@ -1710,6 +1710,107 @@ async def test_editor_aliases_overrides_and_attachment_ids(native_job, native_tr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["enm", "English"])
+async def test_animez_honorific_subtitles_use_one_english_id(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, language):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.subtitle_languages = ["English", language, "Japanese"]
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nVideo\nFormat : AVC\nBit depth : 8 bits\nAudio\nFormat : AAC\n"
+        f"Text #1\nLanguage : English\nText #2\nLanguage : {language}\nTitle : English (Honorifics)\nText #3\nLanguage : Japanese\n"
+    )
+    replies["/torrents/73/edit"] = httpx.Response(
+        200,
+        text=f'<form method="post" action="/torrents/73"><input name="_token" value="test">{EDITOR_FIELDS}'
+        '<select name="subtitles[]"><option value="147">English</option><option value="9">Japanese</option></select></form>',
+    )
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", Mock(side_effect=AssertionError("Do not ask for subtitle IDs")))
+    assert await native_tracker.upload(native_job)
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    assert parse_qs(publish.content.decode())["subtitles[]"] == ["147", "9"]
+
+
+@pytest.mark.asyncio
+async def test_animez_subtitle_variants_from_media_use_editor_options(native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    native_job.subtitle_languages = ["English", "Spanish", "Portuguese", "Chinese"]
+    native_job.mediainfo = {"media": {"track": [{"@type": "Text", "Language": tag} for tag in ("en-US", "en-US", "es-419", "es-ES", "pt-BR", "zh-Hans", "zh-Hant")]}}
+    replies["/upload"] = httpx.Response(
+        200,
+        text=f'<form action="/torrents"><input name="_token" value="test"><input name="torrent" type="file">{EDITOR_FIELDS}'
+        '<select name="subtitles[]"><option value="47">Spanish</option></select></form>',
+    )
+    replies["/torrents/73/edit"] = httpx.Response(
+        200,
+        text=f'<form method="post" action="/torrents/73"><input name="_token" value="test">{EDITOR_FIELDS}'
+        '<input type="hidden" name="subtitles[]"><select name="subtitle_language_ids[]"><option value="12" label="English"></option><option value="15">Spanish</option>'
+        '<option value="17">Portuguese</option><option value="20">Brazilian Portuguese</option>'
+        '<option value="25">Chinese (Simplified)</option><option value="26">Chinese (Traditional)</option></select></form>',
+    )
+    monkeypatch.setattr("src.manual_input.cli_ui.ask_string", Mock(side_effect=AssertionError("Do not ask for subtitle IDs")))
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert "Brazil" in str(preview.find("subtitles").value)
+    assert await native_tracker.upload(native_job)
+    publish = next(req for req in requests if req.url.path == "/torrents/73")
+    sent = parse_qs(publish.content.decode())
+    assert sent["subtitle_language_ids[]"] == ["12", "15", "20", "25", "26"]
+    assert "subtitles[]" not in sent
+
+
+@pytest.mark.asyncio
+async def test_animez_detect_subtitles_without_prepared_list(job, native_job, monkeypatch):
+    from src.trackers.AVISTAZ.animez import AnimeZUploadForm, _language_ids
+
+    native_job.subtitle_languages = None
+    (job / "MEDIAINFO_CLEANPATH.txt").write_text(
+        "General\nVideo\nFormat : AVC\nBit depth : 8 bits\nAudio\nFormat : AAC\n"
+        "Text #1\nLanguage : enm\nTitle : English [Honorifics]\nText #2\nLanguage : Portuguese (BR)\nText #3\nLanguage : Spanish (Latin America)\n"
+    )
+    form = AnimeZUploadForm("token", {"subtitles": {"12": "English", "14": "Portuguese", "16": "Brazilian Portuguese", "18": "Spanish"}})
+    monkeypatch.setattr("src.trackers.AVISTAZ.animez.ask", AsyncMock(side_effect=AssertionError("Do not ask for IDs")))
+    assert await _language_ids(native_job, form, subtitle=True) == ((12, 16, 18), False)
+    review = prepare(job, **RECORD, meta=native_job)
+    assert "[RAW]" not in review["name"]
+    assert not review["unresolved"]
+    form.options["subtitles"]["55"] = "English"
+    with pytest.raises(AnimeZUploadError, match="English"):
+        await _language_ids(native_job, form, subtitle=True)
+
+
+@pytest.mark.asyncio
+async def test_animez_subtitle_overrides_and_unknowns_never_prompt(native_job, monkeypatch):
+    from src.trackers.AVISTAZ.animez import AnimeZUploadForm, _language_ids
+
+    form = AnimeZUploadForm("token", {"subtitles": {"12": "English", "21": "French"}})
+    monkeypatch.setattr("src.trackers.AVISTAZ.animez.ask", AsyncMock(side_effect=AssertionError("Do not ask for IDs")))
+    native_job.subtitle_languages = []
+    assert await _language_ids(native_job, form, subtitle=True) == ((), False)
+    native_job.subtitle_languages = None
+    with pytest.raises(AnimeZUploadError, match="did not identify"):
+        await _language_ids(native_job, form, subtitle=True)
+    native_job.hardcoded_subs, native_job.hardcoded_subs_language = True, "en"
+    assert await _language_ids(native_job, form, subtitle=True) == ((12,), False)
+    native_job.answers["animez.subtitles"] = "21,12,21"
+    assert await _language_ids(native_job, form, subtitle=True) == ((21, 12), False)
+    native_job.answers["animez.subtitles"] = "999"
+    with pytest.raises(AnimeZUploadError, match="valid subtitle languages"):
+        await _language_ids(native_job, form, subtitle=True)
+
+
+def test_animez_subtitle_change_invalidates_review(job, native_job):
+    native_job.subtitle_languages = []
+    track = {"@type": "Text", "Language": "fr-FR"}
+    native_job.mediainfo = {"media": {"track": [track]}}
+    previous = prepare(job, **RECORD, meta=native_job)
+    assert "[RAW]" in previous["name"]
+    track["Language"] = "en-US"
+    updated = prepare(job, **RECORD, meta=native_job, previous=previous)
+    assert "[RAW]" not in updated["name"]
+    assert updated["subtitles"] == ["English (United States)"]
+
+
+@pytest.mark.asyncio
 async def test_animez_language_variants_and_deferred_audio(native_job):
     from src.trackers.AVISTAZ.animez import AnimeZUploadForm, _language_ids, _select_wire
 
