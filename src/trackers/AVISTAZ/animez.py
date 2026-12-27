@@ -34,6 +34,7 @@ from src.trackers.animez import (
     AnimeZReleaseReview,
     MissingScreenshotsError,
     classify_video,
+    language_tags,
     make_candidate,
     media_tags,
     prepare,
@@ -156,18 +157,27 @@ def _validate_form_values(review: AnimeZReleaseReview, fields: AnimeZFormValues,
     if collection and (torrent_id is not None or form.options.get("collection_type")) and _normalized(collection) != _normalized(review["collection"]):
         raise AnimeZUploadError("The AnimeZ collection field conflicts with the reviewed coverage", torrent_id)
 
-    audio = form.options.get(_control(form, AUDIO_NAMES), {})
-    subs = form.options.get(_control(form, SUBTITLE_NAMES), {})
-    codes = {language_code(audio.get(str(value))) for value in fields.languages}
-    codes.update(language_code(subs.get(str(value))) for value in fields.subtitles)
-    raw = "[RAW]" in review["name"]
-    # Language controls may first become available on the editor. A known
-    # conflict already on the initial form should not create a draft.
-    english = "en" in codes
-    if raw and english:
+    audio_options = form.options.get(_control(form, AUDIO_NAMES), {})
+    sub_options = form.options.get(_control(form, SUBTITLE_NAMES), {})
+    audio = {language_code(audio_options.get(str(value))) for value in fields.languages}
+    subs = {language_code(sub_options.get(str(value))) for value in fields.subtitles}
+    reviewed = {tag for tag in ("English Dubbed", "Dual Audio", "Multi Audio", "RAW") if f"[{tag}]" in review["name"]}
+    if "RAW" in reviewed and ("en" in audio or "en" in subs):
         raise AnimeZUploadError("English audio or subtitles conflict with the reviewed RAW tag. Review the release again", torrent_id)
-    if torrent_id is not None and ((raw and None in codes) or (not raw and not english and None not in codes)):
-        raise AnimeZUploadError("The selected languages conflict with the reviewed RAW tag. Review the release again", torrent_id)
+
+    # The initial form may defer either selector to the editor. Check known
+    # audio immediately, even when subtitle options are still unavailable.
+    if torrent_id is None and not audio_options:
+        return
+    checks: list[str] = []
+    try:
+        effective = set(language_tags(audio, subs, language_code(review.get("original_language")), checks))
+    except ValueError as error:
+        raise AnimeZUploadError(str(error), torrent_id) from None
+    if not audio or None in audio or (effective - {"RAW"}) != (reviewed - {"RAW"}):
+        raise AnimeZUploadError("The selected audio conflicts with the reviewed language tags. Review the release again", torrent_id)
+    if (torrent_id is not None or sub_options) and (checks or effective != reviewed):
+        raise AnimeZUploadError("The selected audio or subtitles conflict with the reviewed RAW or audio tags. Review the release again", torrent_id)
 
 
 def _workflow(job: Path, meta: Meta, state: str, torrent_id: int | None = None) -> None:

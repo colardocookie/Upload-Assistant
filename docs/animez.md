@@ -78,7 +78,7 @@ After publication the adapter downloads the torrent through the same session, re
 
 1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt`. Set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce URL in the UA config.
 2. Select **AnimeZ** in the WebUI or use `--trackers ANIMEZ` with your release. UA matches the AnimeZ catalog using the release's MyAnimeList ID and searches for duplicates. If UA can't find the MAL ID during prep, set it with `--mal`.
-3. Check the catalog entry, title, coverage and warnings before confirming. For a dry run use `--debug`. Debug uses a local provisional title and skips member-site writes. AnimeZ accepts local screenshots directly. No external image host is required for AnimeZ alone. Other selected trackers can still require hosting.
+3. Check the catalog entry, title, coverage and warnings before confirming. For a dry run use `--debug`. Debug uses a local provisional title and skips member-site writes. AnimeZ accepts local screenshots directly. UA applies `--trackers-remove` to the explicit or default tracker list before checking image host credentials. No external image host is required when only AnimeZ remains.
 4. Review potential duplicates even if an existing name lacks a season, source or resolution. UA combines matches from the initial and preferred-title searches by torrent ID and checks again after a scheduled wait. UA checks the title against the reported episode range and checks the catalog again before an unattended submission. Overlap, inconsistent episode data or uncertain group ownership requires review. A generic duplicate override cannot approve it unattended.
 
 ### What the confirmation covers
@@ -89,7 +89,9 @@ If the catalog lacks a main title, UA uses its AniDB ID or an unambiguous MAL ma
 
 AniDB dump refreshes share a lock and persisted attempt time across sessions. The download has a 45-second deadline, a 16 MiB transfer limit and a 32 MiB expanded limit. Successful refreshes are spaced at least 24 hours apart. Failed refreshes retain stale titles and start an hour-long cooldown. Clearing cached titles preserves refresh timing. Disabled caching, a disabled provider or zero TTL skips the daily dump. A read-only cache can supply existing titles without starting a refresh.
 
-UA requires six to nine distinct local PNG/JPEG captures. Imported URLs do not count. When possible, UA captures the missing number from the local video, then validates the result again. Unknown subtitle data does not imply `[RAW]`. Valid explicit language and resolution answers take precedence over inference. Regional and script variants must match the form or be selected by exact option ID. If the selected languages contradict the reviewed `[RAW]` tag or the format conflicts with the catalog, correct the selection and review the release again.
+UA requires six to nine distinct local PNG/JPEG captures. Imported URLs do not count. When possible, UA captures the missing number from the local video, then validates the result again.
+
+Valid explicit language and resolution answers take precedence over inference. Regional and script variants must match the form or be selected by exact option ID. UA checks `[English Dubbed]`, `[Dual Audio]` and `[Multi Audio]` against the selected audio tracks. English subtitles affect `[RAW]` eligibility only. Unknown subtitle data does not imply `[RAW]`. If the selected languages contradict the reviewed title or the format conflicts with the catalog, correct the selection and review the release again.
 
 ### Drafts, recovery and client handoff
 

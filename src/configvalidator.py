@@ -340,16 +340,19 @@ def _inactive_hook_files(default: dict[str, Any]) -> list[str]:
         return []
 
 
-def validate_config(config: Any, active_trackers: list[str] | None = None, active_imghost: str | None = None) -> tuple[bool, list[str], list[ConfigValidationWarning]]:
+def validate_config(
+    config: Any, active_trackers: list[str] | str | None = None, active_imghost: str | None = None, trackers_remove: str | bool = False
+) -> tuple[bool, list[str], list[ConfigValidationWarning]]:
     """
     Validate the config dictionary structure and types.
 
     Args:
         config: The config object to validate
-        active_trackers: List of tracker names that will be used (from meta.trackers)
+        active_trackers: List or comma-separated names of trackers to use (from meta.trackers)
                         If None, uses default_trackers from config
         active_imghost: The image host to use (from meta.imghost)
                        If None, uses img_host_1 from config
+        trackers_remove: Comma-separated exclusions applied to explicit or default trackers
 
     Returns:
         Tuple of (is_valid, errors, warnings)
@@ -400,20 +403,17 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
             )
         )
 
-    # Validate TRACKERS section
-    # Determine which trackers are active
+    # Apply exclusions to the same selection for all tracker and host checks.
     trackers_section = _as_dict(config_dict.get("TRACKERS"))
-    if active_trackers is None:
-        # Fall back to default_trackers from config
-        default_trackers_val = trackers_section.get("default_trackers", "")
-        if isinstance(default_trackers_val, str) and default_trackers_val.strip():
-            active_trackers = [t.strip().upper() for t in default_trackers_val.split(",") if t.strip()]
-        elif _is_obj_list(default_trackers_val):
-            active_trackers = [t.strip().upper() for t in default_trackers_val if isinstance(t, str) and t.strip()]
-        else:
-            active_trackers = []
+    selected: object = trackers_section.get("default_trackers", "") if active_trackers is None else active_trackers
+    if isinstance(selected, str):
+        selected = selected.split(",")
+    trackers_upper = [t.strip().upper() for t in selected if isinstance(t, str) and t.strip()] if _is_obj_list(selected) else []
+    if isinstance(trackers_remove, str) and trackers_remove:
+        removed = {name.strip().upper() for name in trackers_remove.split(",")}
+        trackers_upper = [name for name in trackers_upper if name not in removed]
 
-    tracker_errors, tracker_warnings = _validate_trackers_section(trackers_section, active_trackers)
+    tracker_errors, tracker_warnings = _validate_trackers_section(trackers_section, trackers_upper)
     errors.extend(tracker_errors)
     warnings.extend(tracker_warnings)
 
@@ -424,7 +424,6 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
         warnings.extend(client_warnings)
 
     # Determine if Usenet is active (either because USENET is a target tracker, a Usenet tracker class is active, or enabled in config)
-    trackers_upper = [t.upper() for t in active_trackers] if active_trackers else []
     local_only = False
     is_usenet_tracker_active = False
     try:

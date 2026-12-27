@@ -6,6 +6,7 @@ import logging
 import sys
 import tarfile
 import threading
+from dataclasses import replace
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ from PIL import Image
 
 from src import screenshot_manifest, takescreens, trackerstatus, webui_events
 from src.anidb_titles import ANIDB_TITLES_URL, ARM_IDS_URL, clear_anidb_title_cache, parse_anidb_main_titles, resolve_anidb_identity, resolve_anidb_main_title
-from src.cogs.redaction import Redaction
+from src.cogs.redaction import Redaction, redact_announces
 from src.console import current_release_log_path, logger
 from src.cookie_auth import CookieValidator
 from src.dupe_checking import DupeChecker
@@ -306,7 +307,8 @@ EDITOR_FIELDS = """<select name="format"><option value="TV">TV</option></select>
           <select name="resolution"><option value="1080p">1080p</option></select>
           <select name="rip_type"><option value="WEB-DL">WEB-DL</option></select>
           <select name="collection_type"><option value="single">Single</option><option value="batch">Batch</option><option value="complete">Complete</option></select>
-          <select name="languages[]"><option value="80">Japanese</option></select>"""
+          <select name="languages[]"><option value="80">Japanese</option><option value="45">English</option><option value="50">French</option></select>"""
+SUBTITLE_FIELDS = '<select name="subtitles[]"><option value="45">English</option><option value="50">French</option></select>'
 
 
 @pytest.fixture
@@ -336,7 +338,7 @@ def animez_transport():
         if path == "/torrents/73/edit":
             return httpx.Response(
                 200,
-                text=f'<form method="post" action="/torrents/73"><input name="_method" value="PATCH"><input name="_token" value="editor-token">{EDITOR_FIELDS}<select name="subtitles[]"><option value="45">English</option></select></form>',
+                text=f'<form method="post" action="/torrents/73"><input name="_method" value="PATCH"><input name="_token" value="editor-token">{EDITOR_FIELDS}{SUBTITLE_FIELDS}</form>',
             )
         if path == "/torrents/73/screenshots":
             return httpx.Response(201, json={"success": True, "image": {"id": len(requests)}})
@@ -350,7 +352,7 @@ def animez_transport():
 
 
 UPLOAD_SELECTION: AnimeZSelection = {"anime_id": 42, "mal_id": 123, "title": "Example", "year": 2026, "format_name": "TV"}
-UPLOAD_FIELDS = AnimeZFormValues("1080p", "WEB-DL", "single", (80, 45), (45, 50))
+UPLOAD_FIELDS = AnimeZFormValues("1080p", "WEB-DL", "single", (80,), (45, 50))
 TEST_ANNOUNCE = "https://tracker.animez.to/announce/sample"
 
 
@@ -358,6 +360,7 @@ TEST_ANNOUNCE = "https://tracker.animez.to/announce/sample"
 @pytest.mark.parametrize("json_receipt", [False, True])
 async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: bool):
     transport, requests, replies, downloaded = animez_transport
+    update(job, original_language="ja", audio_languages=["Japanese", "English"], subtitle_languages=["English", "French"])
     if json_receipt:
         replies["/torrents/73"] = httpx.Response(200, json={"success": True, "torrent_url": "https://animez.to/torrents/73"})
         replies["/upload"] = httpx.Response(
@@ -368,7 +371,7 @@ async def test_animez_upload(job: Path, animez_transport: Any, json_receipt: boo
     (job / "[ANIMEZ].torrent").write_bytes(b"previously saved")
     async with httpx.AsyncClient(transport=transport, follow_redirects=True) as session:
         session.cookies.set("animez_test_session", "mock-member", domain="animez.to")
-        result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, UPLOAD_FIELDS, announce=TEST_ANNOUNCE)
+        result = await AnimeZ(session).upload(job, UPLOAD_SELECTION, replace(UPLOAD_FIELDS, languages=(80, 45)), announce=TEST_ANNOUNCE)
     assert [(request.method, request.url.path) for request in requests] == [
         ("GET", "/upload"),
         ("POST", "/torrents"),
@@ -871,15 +874,23 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
 
 
 @pytest.mark.asyncio
-async def test_animez_complete_pack_title_and_form_agree(job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any):
+@pytest.mark.parametrize(
+    "folder, filename",
+    [("Example", "0{}.mkv"), ("Example 2nd Season", "0{}.mkv"), ("Example", "Example 2nd Season - 0{}.mkv"), ("Example", "Example 2nd Season E0{}.mkv")],
+)
+async def test_animez_complete_pack_title_and_form_agree(
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any, folder: str, filename: str
+):
     _, requests, replies, _ = animez_transport
     native_job.tv_pack = True
     native_job.episode = "E01-E02"
+    native_job.season = "S02"
+    native_job.unattended = True
     native_catalog["animes"][0].update(status="finished", episode_count=2)
     replies["/search"] = httpx.Response(200, json=native_catalog)
     info = {key: value for key, value in INFO.items() if key != b"length"}
-    info[b"name"] = b"Example"
-    info[b"files"] = [{b"path": [b"01.mkv"], b"length": 6}, {b"path": [b"02.mkv"], b"length": 6}]
+    info[b"name"] = folder.encode()
+    info[b"files"] = [{b"path": [filename.format(episode).encode()], b"length": 6} for episode in (1, 2)]
     write(job / "BASE.torrent", info)
     replies["/torrents/73/download"] = httpx.Response(
         200, content=bencodepy.encode({b"announce": TEST_ANNOUNCE.encode(), b"info": {**info, b"source": b"ANIMEZ", b"entropy": 17}})
@@ -1257,6 +1268,7 @@ def test_animez_subtitle_copy(native_job, value):
 @pytest.mark.asyncio
 async def test_editor_aliases_overrides_and_attachment_ids(native_job, native_tracker, native_catalog, animez_transport):
     _, requests, replies, _ = animez_transport
+    native_job.audio_languages = ["English"]
     native_job.answers.update({"animez.resolution": "7", "animez.languages": "8"})
     native_job.manual_answers["animez.subtitles"] = ["12", "13"]
     replies["/search"] = httpx.Response(200, json=native_catalog)
@@ -1593,16 +1605,20 @@ async def test_inferred_pack_range_excludes_specials_and_extras(job, native_job,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "bounds",
+    "bounds, expected_end",
     [
-        {"episode_start": 3, "episode_end": None},
-        {"episode_start": 3, "episode_end": 3},
-        {"episode_start": 1, "episode_end": 2},
-        {"episode_start": None, "episode_end": 4},
-        {"episode_start": 3, "episode_end": None, "name": "Example", "release_name": "Example S01E03-E04"},
+        ({"episode_start": 3, "episode_end": None}, 4),
+        ({"episode_start": 3, "episode_end": 3}, 4),
+        ({"episode_start": 1, "episode_end": 2}, 4),
+        ({"episode_start": None, "episode_end": 4}, 4),
+        ({"episode_start": 3, "episode_end": None, "name": "Example", "release_name": "Example S01E03-E04"}, 4),
+        ({"episode_start": 3, "name": "Example - 03 ~ 04"}, 4),
+        ({"episode_start": 3, "name": "Example - 03 \u2014 04"}, 4),
+        ({"episode_start": 3, "name": "Example - 03 - 04v2"}, 4),
+        ({"episode_start": 3, "name": "Example - 03 through 04"}, 3),
     ],
 )
-async def test_overlapping_batch_never_publishes_unattended(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, bounds):
+async def test_overlapping_batch_never_publishes_unattended(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch, bounds, expected_end):
     _, requests, replies, _ = animez_transport
     native_job.trackers = ["ANIMEZ"]
     native_job.season, native_job.episode, native_job.tv_pack = "S01", "E04-E05", True
@@ -1617,7 +1633,8 @@ async def test_overlapping_batch_never_publishes_unattended(job, native_job, nat
     assert await trackerstatus.TrackerStatusManager(config).process_all_trackers(native_job) == 0
     assert native_job.tracker_status["ANIMEZ"]["dupe"]
     initial = native_job.initial_dupes["ANIMEZ"]
-    assert initial[0]["episode_end"] == 4
+    assert initial[0]["coverage_uncertain"]
+    assert initial[0]["episode_end"] == expected_end
     assert (await DupeChecker(config).filter_dupes(initial, native_job, "ANIMEZ"))[0]["needs_review"]
     native_job.initial_dupes["ANIMEZ"] = []
     assert not await recheck_dupes_after_wait(native_job, config, "ANIMEZ", native_tracker, "scheduled")
@@ -1655,11 +1672,34 @@ def test_batch_disjoint_requires_reliable_bounds(native_job):
     assert conflicts([{**partial, "name": "Example - 01-02"}], native_job)[0]["needs_review"]
     assert not conflicts([{**partial, "collection_type": "Single"}], native_job)
     assert not conflicts([{**partial, "name": "Example - 03"}], native_job)
+    assert not conflicts([{**partial, "name": "Example - 03v2 [10-bit] [Group] 1080p"}], native_job)
+
+
+@pytest.mark.parametrize("separator", ["~", "\uff5e", "\u2013", "\u2014", "-", " to "])
+def test_versioned_batch_bounds_are_parsed_without_metadata(separator):
+    from src.slot_rules.trackers.animez import evidence
+
+    row = evidence({"name": f"Example S01E03v2{separator}E04v3 (2026) [Group] 1080p"})
+    assert (row["episode_start"], row["episode_end"]) == (3, 4)
+    assert not row.get("coverage_uncertain")
+
+
+@pytest.mark.parametrize("suffix", [" / 04", " & 04", "+04", " 04", " ~ ?", "v2 plus 04", " [~ 04]", "x04", "-04-06"])
+def test_unparsed_episode_continuation_requires_review(native_job, suffix):
+    from src.slot_rules.trackers.animez import conflicts
+
+    native_job.episode, native_job.tv_pack = "E05-E06", True
+    row = {"name": f"Example - 03{suffix}", "episode_start": 3, "episode_end": 3}
+    assert conflicts([row], native_job)[0]["needs_review"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("season", ["S01", 1])
-async def test_wrong_season_complete_rejected_before_draft(job, native_job, native_tracker, native_catalog, animez_transport, season):
+@pytest.mark.parametrize(
+    "folder, filename",
+    [("Example", "Example.S02E0{}.mkv"), ("Example 2nd Season", "0{}.mkv"), ("Example", "Example 3rd Season - 0{}.mkv")],
+)
+async def test_wrong_season_complete_rejected_before_draft(job, native_job, native_tracker, native_catalog, animez_transport, season, folder, filename):
     _, requests, replies, _ = animez_transport
     native_job.unattended = True
     native_job.season, native_job.episode, native_job.tv_pack = season, "E01-E02", True
@@ -1667,7 +1707,7 @@ async def test_wrong_season_complete_rejected_before_draft(job, native_job, nati
     native_catalog["torrents"] = []
     replies["/search"] = httpx.Response(200, json=native_catalog)
     info = {key: value for key, value in INFO.items() if key != b"length"}
-    info.update({b"name": b"Example", b"files": [{b"path": [f"Example.S02E0{episode}.mkv".encode()], b"length": 6} for episode in (1, 2)]})
+    info.update({b"name": folder.encode(), b"files": [{b"path": [filename.format(episode).encode()], b"length": 6} for episode in (1, 2)]})
     write(job / "BASE.torrent", info)
     preview = await native_tracker.get_payload_preview(native_job)
     assert "claimed season" in preview.find("name").note
@@ -1688,6 +1728,62 @@ async def test_subtitle_override_cannot_change_reviewed_raw_status(native_job, n
     assert not await native_tracker.upload(native_job)
     assert "RAW" in native_job.tracker_status["ANIMEZ"]["status_message"]
     assert not any(req.url.path in {"/torrents/73/screenshots", "/torrents/73"} for req in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "audio, override, tag, valid",
+    [
+        (["English"], ["80"], "English Dubbed", False),
+        (["Japanese", "English"], ["80"], "Dual Audio", False),
+        (["Japanese", "English", "French"], ["80", "45"], "Multi Audio", False),
+        (["Japanese"], ["45"], "", False),
+        (["Japanese", "English"], ["45", "50"], "Dual Audio", False),
+        (["English"], ["45"], "English Dubbed", True),
+        (["Japanese", "English"], ["80", "45"], "Dual Audio", True),
+        (["Japanese", "English", "French"], ["80", "45", "50"], "Multi Audio", True),
+        (["Japanese"], ["80"], "", True),
+    ],
+)
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_audio_override_respects_reviewed_tags_with_english_subs(native_job, native_tracker, native_catalog, animez_transport, audio, override, tag, valid, deferred):
+    _, requests, replies, _ = animez_transport
+    native_job.audio_languages, native_job.original_language = audio, "ja"
+    native_job.manual_answers.update({"animez.languages": override, "animez.subtitles": ["45"]})
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    fields = EDITOR_FIELDS + SUBTITLE_FIELDS
+    initial = EDITOR_FIELDS.split('<select name="languages')[0] if deferred else fields
+    replies["/upload"] = httpx.Response(
+        200,
+        text=f'<form action="/torrents"><input name="_token" value="test"><input type="file" name="torrent">{initial}</form>',
+    )
+    replies["/torrents/73/edit"] = httpx.Response(200, text=f'<form method="post" action="/torrents/73"><input name="_token" value="edit">{fields}</form>')
+    preview = await native_tracker.get_payload_preview(native_job)
+    assert preview.name == "Example - 00 (2026) [Group]" + (f" [{tag}]" if tag else "")
+    assert await native_tracker.upload(native_job) is valid
+    if valid:
+        publish = parse_qs(next(req.content.decode() for req in requests if req.url.path == "/torrents/73"))
+        assert publish["name"] == [preview.name]
+        assert publish["languages[]"] == override
+        assert publish["subtitles[]"] == ["45"]
+    else:
+        assert "audio" in native_job.tracker_status["ANIMEZ"]["status_message"].lower()
+        assert [req.url.path for req in requests if req.method == "POST"] == (["/torrents"] if deferred else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio, override, tags", [(["Japanese"], ["80"], "[RAW]"), (["Japanese", "French"], ["80", "50"], "[Multi Audio] [RAW]")])
+async def test_matching_raw_language_selections_publish(native_job, native_tracker, native_catalog, animez_transport, audio, override, tags):
+    _, requests, replies, _ = animez_transport
+    native_job.original_language = "ja"
+    native_job.audio_languages, native_job.subtitle_languages = audio, []
+    native_job.manual_answers.update({"animez.languages": override, "animez.subtitles": []})
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    assert await native_tracker.upload(native_job)
+    publish = parse_qs(next(req.content.decode() for req in requests if req.url.path == "/torrents/73"))
+    assert publish["name"] == [f"Example - 00 (2026) [Group] {tags}"]
+    assert publish["languages[]"] == override
+    assert "subtitles[]" not in publish
 
 
 @pytest.mark.asyncio
@@ -1816,6 +1912,27 @@ def test_punctuation_cannot_expose_announce_paths(wrapper, path, caplog):
     assert "tracker.example" in caplog.text
 
 
+@pytest.mark.parametrize("closing", ["[/red]", "[/bold yellow]", "`", "|", "*", "**", "_", "__", "~~"])
+@pytest.mark.parametrize("path", ["announce/{secret}", "{secret}/announce", "{secret}/announce.php"])
+def test_announce_redaction_preserves_formatting(closing, path, caplog):
+    canary = "synthetic_private*opaque~marker"
+    opening = closing.replace("[/", "[")
+    message = f"{opening}https://tracker.example/{path.format(secret=canary)}{closing} next"
+    expected = f"{opening}https://tracker.example/[REDACTED]{closing} next"
+    logger.info("Tracker %s", message)
+    assert caplog.records[-1].getMessage() == f"Tracker {expected}"
+    assert redact_announces(message) == expected
+    assert Redaction.redact_value(message) == expected
+
+
+def test_announce_redaction_keeps_adjacent_table_cells(caplog):
+    message = "|https://tracker.example/announce/private_marker|active|"
+    expected = "|https://tracker.example/[REDACTED]|active|"
+    logger.info("Tracker %s", message)
+    assert caplog.records[-1].getMessage() == f"Tracker {expected}"
+    assert redact_announces(message) == expected
+
+
 @pytest.mark.asyncio
 async def test_bad_cookie_after_automatic_login_is_private(tmp_path, monkeypatch, caplog, recwarn, capsys):
     from scripts import update_exoticaz_tags
@@ -1856,8 +1973,6 @@ async def test_explicit_subtitle_conflict_on_upload_form_stops_before_draft(nati
 
 @pytest.mark.asyncio
 async def test_movie_cannot_be_published_as_tv(job, animez_transport):
-    from dataclasses import replace
-
     transport, requests, _, _ = animez_transport
     update(job, category="MOVIE", episode="", season="")
     async with httpx.AsyncClient(transport=transport) as session:
@@ -1868,11 +1983,35 @@ async def test_movie_cannot_be_published_as_tv(job, animez_transport):
     assert all(request.method == "GET" for request in requests)
 
 
-def test_complete_pack_rejects_conflicting_season_folder(job):
+@pytest.mark.parametrize("folder", ["Example.Season.02", "Example 2nd Season", "Example 3rd Season", "Example 4th Season", "Example S2", "Example S02", "Example Season 2"])
+def test_complete_pack_rejects_conflicting_season_folder(job, folder):
     update(job, season="S01", tv_pack=True, episode="E01-E02")
     pack(job, 1, 2)
     info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
-    info[b"name"] = b"Example.Season.02"
+    info[b"name"] = folder.encode()
     write(job / "BASE.torrent", info)
     with pytest.raises(ValueError, match="claimed season"):
         prepare(job, **RECORD, complete=True, episode_count=2)
+
+
+def test_mixed_folder_and_file_seasons_are_rejected(job):
+    update(job, season="S01", tv_pack=True, episode="E01-E02")
+    pack(job, 1, 2)
+    info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+    info[b"name"] = b"Example 1st Season"
+    for item in info[b"files"]:
+        item[b"path"].insert(0, b"2nd Season")
+    write(job / "BASE.torrent", info)
+    with pytest.raises(ValueError, match="claimed season"):
+        prepare(job, **RECORD, complete=True, episode_count=2)
+
+
+@pytest.mark.parametrize("folder", ["Example Final Season", "Example Season 1-2", "Example Season 1 - 2", "Example Season - 01"])
+def test_ambiguous_season_folder_requires_review(job, folder):
+    update(job, season="S01", tv_pack=True, episode="E01-E02")
+    pack(job, 1, 2)
+    info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+    info[b"name"] = folder.encode()
+    write(job / "BASE.torrent", info)
+    review = prepare(job, **RECORD, complete=True, episode_count=2, airing="finished")
+    assert any("season" in check for check in review["unresolved"])

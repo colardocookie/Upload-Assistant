@@ -3411,19 +3411,6 @@ async def do_the_thing(base_dir: str) -> None:
         # Validate config structure and types (after args parsed so we have trackers list)
         from src.configvalidator import group_warnings, validate_config
 
-        # Get active trackers from meta (parsed from command line) or fall back to config default
-        active_trackers: list[str] | None = None
-        if meta.trackers:
-            if isinstance(meta.trackers, str):
-                active_trackers = [t.strip().upper() for t in meta.trackers.split(",") if t.strip()]
-            elif isinstance(meta.trackers, list):
-                trackers_list = meta.trackers
-                active_trackers = [t.strip().upper() for t in trackers_list if (t).strip()]
-
-        if active_trackers and isinstance(meta.trackers_remove, str) and meta.trackers_remove:
-            removed = {name.strip().upper() for name in meta.trackers_remove.split(",")}
-            active_trackers = [name for name in active_trackers if name not in removed]
-
         # Get active imghost from meta (parsed from command line)
         active_imghost: str | None = None
         if meta.imghost:
@@ -3431,7 +3418,7 @@ async def do_the_thing(base_dir: str) -> None:
             if imghost_val:
                 active_imghost = imghost_val
 
-        is_valid, config_errors, config_warnings = validate_config(config, active_trackers, active_imghost)
+        is_valid, config_errors, config_warnings = validate_config(config, meta.trackers or None, active_imghost, meta.trackers_remove)
 
         if not is_valid:
             logger.info("[bold red]Configuration validation failed:[/bold red]")

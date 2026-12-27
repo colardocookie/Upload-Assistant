@@ -9,6 +9,19 @@ from src.meta import Meta
 from src.slot_rules.models import SlotDecision, Verdict
 from src.slot_rules.pages import TRANSCRIBED
 
+_RANGE_SEPARATOR = r"(?:[-\u2010-\u2015\u2212~\uff5e\u301c]|to(?=\s|E?\d|$))"
+_EPISODE_LABEL = re.compile(
+    rf"(?:\s-\s+E?|S\d+E|\bE)(\d{{1,6}})(?:v\d+)?(?:\s*{_RANGE_SEPARATOR}\s*E?(\d{{1,6}})(?:v\d+)?)?(?=$|[\W_]|[a-z]+\d)",
+    re.I,
+)
+
+
+def _unparsed_continuation(tail: str) -> bool:
+    # A partial match must not turn a list or an unfamiliar range into a
+    # disjoint single. Stop at ordinary year, group and technical metadata.
+    continuation = re.split(r"\(\d{4}\)|\[(?:[a-z][\w.-]*|10-bit)\]|\b(?:\d{3,4}p|[xh]\.?26[45])\b", tail, maxsplit=1, flags=re.I)[0]
+    return bool(re.match(rf"\s*(?:{_RANGE_SEPARATOR}|[&/,]|through\b|thru\b)", continuation, re.I) or re.search(r"\d", continuation))
+
 
 def _number(value: object) -> int | None:
     return int(str(value)) if re.fullmatch(r"\d{1,9}", str(value)) else None
@@ -42,8 +55,9 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     for label in (name, row.get("title"), row.get("release_name")):
         if not isinstance(label, str):
             continue
-        for episode in re.finditer(r"(?:\s-\sE?|S\d+E|\bE)(\d{1,6})(?:\s*[-\u2013]\s*E?(\d{1,6}))?(?=[\s.\[(]|$)", label, re.I):
+        for episode in _EPISODE_LABEL.finditer(label):
             first, last = int(episode[1]), int(episode[2] or episode[1])
+            uncertain |= _unparsed_continuation(label[episode.end() :])
             if first != last and (start is None) != (end is None):
                 uncertain = True
             uncertain |= first > last or start not in (None, first) or end not in (None, last)

@@ -56,6 +56,7 @@ class AnimeZReleaseReview(TypedDict):
     ua_type: str
     audio: list[str] | str | None
     subtitles: list[str] | str | None
+    original_language: NotRequired[str | None]
     media_info: str
     base: str
     files: dict[str, list[str]]
@@ -234,7 +235,7 @@ def select_screenshots(job: Path, meta: Meta) -> list[str]:
     return selected
 
 
-def _language_tags(meta: Meta, text_languages: list[str | None], checks: list[str]) -> list[str]:
+def _detected_language_tags(meta: Meta, text_languages: list[str | None], checks: list[str]) -> list[str]:
     def codes(values: list[str] | str | None) -> set[str | None]:
         items = [values] if isinstance(values, str) else values or []
         return {language_code(part.strip()) for item in items for part in item.split(",")}
@@ -244,7 +245,13 @@ def _language_tags(meta: Meta, text_languages: list[str | None], checks: list[st
     if meta.hardcoded_subs:
         subs.add(language_code(meta.hardcoded_subs_language))
         checks.append("Confirm hardsub eligibility and show hardsubs in screenshots.")
-    original = language_code(meta.original_language)
+    if not subs and meta.subtitle_languages is None:
+        subs.add(None)
+    return language_tags(audio, subs, language_code(meta.original_language), checks)
+
+
+def language_tags(audio: set[str | None], subs: set[str | None], original: str | None, checks: list[str]) -> list[str]:
+    """Apply the same rules to detected tracks and effective form selections."""
     tags: list[str] = []
     if None in audio or not audio:
         checks.append("Confirm unidentified audio languages before choosing tags.")
@@ -259,7 +266,7 @@ def _language_tags(meta: Meta, text_languages: list[str | None], checks: list[st
         else:
             tags.append("Dual Audio" if audio == {original, "en"} else "Multi Audio")
     if "en" not in audio and "en" not in subs:
-        if None in subs or (not subs and meta.subtitle_languages is None):
+        if None in subs:
             checks.append("Confirm subtitle languages and RAW eligibility. Check for subtitled releases first.")
         else:
             tags.append("RAW")
@@ -307,7 +314,7 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
         if require_report:
             raise ValueError("Expected English MediaInfo with General, Video and Audio sections")
         video = videos[0] if videos else {}
-        tags = _language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
+        tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
         raw_codec = video.get("format") or meta.video_codec or meta.video_encode or ""
         codec = codec_from_text(raw_codec)
         depth = re.sub(r"[\s-]*bits?$", "", str(video.get("bit depth") or meta.bit_depth or "").lower())
@@ -358,7 +365,7 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
     if len(tracks) > 1:
         checks.append("Confirm an original-language track and any remux track limits.")
-    tags = _language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
+    tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
     if "HDR10+" in hdr:
         tags.append("HDR10+")
@@ -472,8 +479,19 @@ def classify_video(filename: str) -> tuple[str, int | None, int | None]:
         return "specials", None, None
     if re.search(r"(?:^|[\W_])(?:extras?|bonus|NCOP\d*|NCED\d*|creditless|trailers?)(?=$|[\W_])", filename, re.I):
         return "extras", None, None
-    match = re.search(r"(?:S(\d+)E|\s-\s|^(?=\d+$))(\d{1,6})(?:v\d+)?(?=$|[\s\[(_\.])", Path(filename).stem, re.I)
+    match = re.search(r"(?:S(\d+)E|(?<![a-z0-9])E|\s-\s+|^(?=\d+(?:v\d+)?$))(\d{1,6})(?:v\d+)?(?=$|[\s\[(_\.])", Path(filename).stem, re.I)
     return "episodes", int(match[1]) if match and match[1] else None, int(match[2]) if match else None
+
+
+# Consume the full ordinal before looking for a prefix such as "Season 2".
+# The spaced dash in "2nd Season - 01" introduces the episode.
+_SEASON_LABEL = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?P<ordinal>\d{1,3})(?:st|nd|rd|th)[ ._-]+Season"
+    r"|(?:S|Season(?:[ ._]*|-))(?P<number>\d{1,3})(?:E\d+(?:v\d+)?)?"
+    r"|Seasons?)(?=[\W_]|$)",
+    re.I,
+)
 
 
 def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
@@ -494,13 +512,20 @@ def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool,
         raise ValueError(f"Episode coverage conflicts with the torrent: found {len(groups['episodes'])} regular videos for {review.expected_files} expected")
     if meta.tv_pack:
         # Some releases use bare episode numbers inside season folders.
+        ambiguous = False
         for path in (info[b"name"].decode(), *groups["episodes"]):
-            seasons.update(int(value) for value in re.findall(r"(?<![a-z0-9])(?:S|Season[ ._-]*)(\d{1,3})(?:E\d+|(?=[\W_]|$))", path, re.I))
-    if seasons and meta.tv_pack:
+            for label in _SEASON_LABEL.finditer(path):
+                if value := label["ordinal"] or label["number"]:
+                    seasons.add(int(value))
+                else:
+                    ambiguous = True
+                suffix = path[label.end() :]
+                if re.match(r"[-~\u2013\u2014]\d", suffix) or re.match(r"\s*[-~&+\u2013\u2014]\s*\d+(?:/|$)", suffix):
+                    ambiguous = True
         claimed = re.fullmatch(r"S?(\d+)", str(meta.season or meta.season_int or "").strip(), re.I)
-        if (claimed and seasons != {int(claimed[1])}) or (meta.season_int and seasons != {int(meta.season_int)}):
+        if seasons and ((claimed and seasons != {int(claimed[1])}) or (meta.season_int and seasons != {int(meta.season_int)})):
             raise ValueError("The torrent season conflicts with the claimed season")
-        if not claimed and meta.season:
+        if ambiguous or (seasons and not claimed):
             review.unresolved.append("Confirm that the torrent matches the claimed season.")
     if review.coverage:
         start, *ends = map(int, review.coverage.split("-"))
@@ -665,6 +690,7 @@ def prepare(
         "ua_type": meta.type,
         "audio": meta.audio_languages,
         "subtitles": meta.subtitle_languages,
+        "original_language": meta.original_language,
         "media_info": report.name,
         "base": torrent.relative_to(job).as_posix(),
         "screenshots": screenshots,

@@ -43,7 +43,8 @@ class PathAwareEncoder(json.JSONEncoder):
 # Announce paths may carry an opaque credential on either side of /announce.
 _ANNOUNCE_PATH = re.compile(
     r"""(?:(?P<scheme>https?|udp)://(?:[^/\s"'<>]*@)?(?P<host>[^/\s"'<>]+))?"""
-    r"""/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>)\]},.;:!]|$)(?:[/?#][^\s"'<>]*)?""",
+    r"""/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>)\]},.;:!`|*_~]|\[/|$)"""
+    r"""(?:[/?#](?:(?!\[/)[^\s"'<>`|])*)?""",
     re.I,
 )
 
@@ -51,10 +52,10 @@ _ANNOUNCE_PATH = re.compile(
 def redact_announces(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         origin = f"{match['scheme']}://{match['host']}" if match["scheme"] else ""
-        # Keep surrounding punctuation, but never split a token at an
-        # embedded parenthesis or bracket.
+        # Underscores, stars and tildes can also occur inside a credential.
+        # Preserve only trailing markup, never split the token at them.
         path = match[0]
-        trailing = path[len(path.rstrip(")]},.;:!")) :]
+        trailing = path[len(path.rstrip(")]},.;:!*_~")) :]
         return origin + "/[REDACTED]" + trailing
 
     return _ANNOUNCE_PATH.sub(replace, text) if "announce" in text.lower() else text

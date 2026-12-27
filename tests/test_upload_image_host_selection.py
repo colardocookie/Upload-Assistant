@@ -147,3 +147,24 @@ def test_native_host_configuration_is_respected_at_startup(target, rehost):
     config = {"DEFAULT": {"tmdb_api": "mock", "img_host_1": "imgbb"}, "TRACKERS": {target: {"img_rehost": rehost}}}
     valid, _, _ = validate_config(config, ["ANIMEZ", target])
     assert valid is rehost
+
+
+@pytest.mark.parametrize("defaults", ["ANIMEZ,AITHER", ["ANIMEZ", "AITHER"]])
+@pytest.mark.parametrize(
+    "args, valid",
+    [
+        (["--trackers-remove", "AITHER"], True),
+        ([], False),
+        (["--trackers", "ANIMEZ,AITHER", "--trackers-remove", "aither"], True),
+        (["--trackers-remove", "ANIMEZ"], False),
+    ],
+)
+def test_startup_applies_tracker_removals_after_resolving_defaults(defaults, args, valid):
+    from src.args import Args
+    from src.configvalidator import validate_config
+
+    config = {"DEFAULT": {"tmdb_api": "mock", "screens": 6, "img_host_1": "imgbb", "imgbb_api": ""}, "TRACKERS": {"default_trackers": defaults}}
+    meta, _, _ = Args(config).parse(["Example.mkv", *args])
+    success, errors, _ = validate_config(config, meta.trackers or None, trackers_remove=meta.trackers_remove)
+    assert success is valid, errors
+    assert any("imgbb_api" in error for error in errors) is not valid
