@@ -56,15 +56,17 @@ _ANNOUNCE_PATH = re.compile(
     re.I,
 )
 _PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[\]`|]+""", re.I)
-_RICH_LINK = re.compile(r"(\[link=[^\[\]\r\n]*\])", re.I)
+# Any Rich style can include a URL. Only split brackets with a path or
+# query marker so a bracketed IPv6 host stays attached to its URL.
+_RICH_TAG = re.compile(r"(\[(?=[^\[\]\r\n]*[/?&])[^\[\]\r\n]*\])")
 
 
 def redact_announces(text: str) -> str:
-    if "[link=" not in text.lower():
+    if "[" not in text:
         return _redact_urls(text, "[REDACTED]")
     # The captured opening tags occupy the odd positions. Brackets in a
     # replacement there would close the tag before its visible text.
-    return "".join(_redact_urls(part, "REDACTED" if index % 2 else "[REDACTED]") for index, part in enumerate(_RICH_LINK.split(text)))
+    return "".join(_redact_urls(part, "REDACTED" if index % 2 else "[REDACTED]") for index, part in enumerate(_RICH_TAG.split(text)))
 
 
 def _redact_urls(text: str, placeholder: str) -> str:

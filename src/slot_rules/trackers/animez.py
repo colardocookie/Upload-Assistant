@@ -40,10 +40,12 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     for key, bound in (("episode_start", start), ("episode_end", end)):
         if bound is None and row.get(key) not in (None, ""):
             uncertain = True
-    for label in (name, row.get("title"), row.get("release_name")):
+    # The series title can also be the display name on a later pass through
+    # evidence(). No catalog text field proves coverage with just a number.
+    for label in (row.get("name"), row.get("title"), row.get("release_name")):
         if not isinstance(label, str):
             continue
-        for coverage in episode_ranges(label):
+        for coverage in episode_ranges(label, allow_isolated_number=False):
             if coverage is None:
                 uncertain = True
                 continue
