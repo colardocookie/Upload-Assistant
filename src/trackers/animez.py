@@ -410,8 +410,6 @@ def media_tags(meta: Meta, report: Path | None, checks: list[str], *, require_re
             raise ValueError("Audio below 128 kb/s requires WEB-DL")
     if truehd and not ac3:
         checks.append("Confirm embedded AC-3 compatibility or supply an AC-3 track for TrueHD.")
-    if meta.type == "REMUX" and len(main_tracks) > 2:
-        checks.append("Confirm remux audio track limits.")
     audio_override = [track.get("language") for track in main_tracks] if commentary_excluded else None
     tags = _detected_language_tags(meta, [fields.get("language") for kind, fields in sections if kind == "text"], checks, audio_override=audio_override)
     hdr = f"{meta.hdr or ''} {video.get('hdr format', '')}".upper()
@@ -470,7 +468,7 @@ def review_title(
         if episodes or meta.episode or meta.tv_pack or meta.category == "TV":
             raise ValueError("Movie selection conflicts with episodic metadata")
     elif complete and not meta.tv_pack and not (episodes or meta.episode):
-        checks.append("Confirm that this single video covers the entire entry.")
+        reminders.append("Confirm that this single video covers the entire entry.")
     else:
         if meta.category == "MOVIE":
             raise ValueError("Episodic selection conflicts with movie metadata")
@@ -497,20 +495,20 @@ def review_title(
         else:
             coverage = f"{start:02d}"
             if complete:
-                checks.append("Confirm this episode constitutes the entire entry.")
+                reminders.append("Confirm this episode constitutes the entire entry.")
             elif format_name in {"TV", "TV_SHORT"}:
-                checks.append("Confirm still airing, upload sequence and group/resolution exclusivity.")
+                reminders.append("Confirm still airing, upload sequence and group/resolution exclusivity.")
         if not complete:
             name += f" - {coverage}"
     if specials:
         if not meta.tv_pack:
             raise ValueError("Included specials require a series pack")
-        checks.append("Confirm specials share the same AniDB ID.")
+        reminders.append("Confirm specials share the same AniDB ID.")
         name += " + Specials"
     if extras:
         if meta.type != "REMUX" or format_name == "MOVIE":
             raise ValueError("Extras require a remux in this video-only workflow")
-        checks.append("Confirm the remux extras are eligible for this entry.")
+        reminders.append("Confirm the remux extras are eligible for this entry.")
         name += " + Extras"
     if not has_year:
         name += f" ({year})"
@@ -710,16 +708,17 @@ def prepare(
             warnings.append(f"Episode range {review.coverage} exceeds finished AnimeZ catalog entry ({episode_count} episodes) — episodes do not line up.")
         elif meta.tv_pack and not complete and (start_ep > 1 or end_ep < episode_count):
             warnings.append(f"Episode range {review.coverage} has fewer episodes than the finished AnimeZ catalog entry ({episode_count} episodes) — episodes do not line up.")
+    reminders = list(review.checks)
     if format_name in {"SPECIAL", "MUSIC"}:
-        checks.append("Confirm that this special content is eligible under the selected catalog entry.")
+        reminders.append("Confirm that this special content is eligible under the selected catalog entry.")
     if meta.tv_pack and airing != "finished":
-        checks.append("Confirm the pack includes all available episodes and respects release ownership.")
+        reminders.append("Confirm the pack includes all available episodes and respects release ownership.")
     files: dict[str, list[str]] = {}
     if not preview or torrent.is_file():
         info = _read_torrent(torrent)[b"info"]
         files = _classify_files(info, review, specials, extras, meta)
         if len(files["episodes"]) == 1 and b"files" in info and not specials and not extras:
-            checks.append("Confirm the single-file folder carries essential information.")
+            reminders.append("Confirm the single-file folder carries essential information.")
         extensions = {Path(name).suffix.lower() for group in files.values() for name in group}
         if extensions & {".ogg", ".ogm"}:
             checks.append("Verify no better version exists for this OGG/OGM release.")
@@ -749,7 +748,7 @@ def prepare(
         "format": format_name,
         "collection": review.collection,
         "episodes": review.coverage,
-        "manual_checks": list(dict.fromkeys(review.checks + checks + warnings)),
+        "manual_checks": list(dict.fromkeys(reminders + checks + warnings)),
         "resolution": meta.resolution,
         "ua_source": meta.source,
         "ua_type": meta.type,

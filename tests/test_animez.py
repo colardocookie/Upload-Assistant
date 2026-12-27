@@ -1711,13 +1711,17 @@ async def test_review_reuses_unchanged_hashes_and_rechecks_changed_images(job, n
 
 
 @pytest.mark.asyncio
-async def test_eligibility_decline_stops_before_draft(native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
+async def test_eligibility_decline_stops_before_draft(job, native_job, native_tracker, native_catalog, animez_transport, monkeypatch):
     _, requests, replies, _ = animez_transport
+    native_job.tv_pack, native_job.episode = True, "E01-E02"
+    native_job.answers["animez.specials"] = "yes"
+    native_catalog["animes"][0].update(status="finished", episode_count=2)
     replies["/search"] = httpx.Response(200, json=native_catalog)
+    pack(job, 1, 2, "SP01.mp4")
     confirm = Mock(return_value=False)
     monkeypatch.setattr("src.manual_input.cli_ui.ask_yes_no", confirm)
     assert not await native_tracker.upload(native_job)
-    assert "exclusivity" in confirm.call_args.args[0]
+    assert "mixed containers" in confirm.call_args.args[0]
     assert all(request.method == "GET" for request in requests)
 
 
@@ -3171,20 +3175,21 @@ async def test_radio_and_dynamic_collection_type_do_not_prompt(job: Path, native
 
 
 def test_dual_audio_encode_does_not_prompt_for_remux_track_limits(job: Path, native_job: Meta):
-    """Standard dual-audio non-remux encodes with original language present need no eligibility prompt."""
+    """Standard dual-audio encodes and multi-track remuxes need no routine eligibility prompt."""
     (job / "MEDIAINFO_CLEANPATH.txt").write_text(
         "General\nComplete name : Example.mkv\n\n"
         "Video\nFormat : HEVC\nBit depth : 10 bits\n\n"
         "Audio #1\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : Japanese\n\n"
         "Audio #2\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : English\n\n"
+        "Audio #3\nFormat : FLAC\nBit rate : 640 kb/s\nLanguage : French\n\n"
         "Text\nLanguage : English\n",
         encoding="utf-8",
     )
-    native_job.type = "ENCODE"
-    native_job.audio_languages = ["Japanese", "English"]
+    native_job.type = "REMUX"
+    native_job.audio_languages = ["Japanese", "English", "French"]
     native_job.subtitle_languages = ["English"]
     native_job.original_language = "ja"
 
     review = prepare(job, **RECORD, meta=native_job, preview=True)
-    assert "[Dual Audio]" in review["name"]
-    assert not any("remux track limits" in item for item in review["unresolved"])
+    assert "[Multi Audio]" in review["name"]
+    assert review["unresolved"] == []
