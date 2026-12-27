@@ -43,7 +43,11 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     for label in (name, row.get("title"), row.get("release_name")):
         if not isinstance(label, str):
             continue
-        for first, last, continuation in episode_ranges(label):
+        for coverage in episode_ranges(label):
+            if coverage is None:
+                uncertain = True
+                continue
+            first, last, continuation = coverage
             uncertain |= continuation
             if first != last and (start is None) != (end is None):
                 uncertain = True

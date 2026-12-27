@@ -48,10 +48,10 @@ _ORIGIN = r"""(?<![a-z0-9+.-])(?P<scheme>https?|udp)://(?:[^/\s"'<>\[`|]*@)?(?P<
 _RELATIVE = r"""(?:^|(?<=[\s"'<>(){}\[\],;:=`|*]))""" rf"(?=/{_PATH_SEGMENT}/)"
 # A period or Markdown emphasis can close a sentence or wrapper, but
 # cannot split a filename or identifier such as announce.py or announce_url.
-_ENDPOINT_END = r"""(?=[/?]|(?:[.!:]|__?|~~)?(?:[\s"'<>()\]},;`|*]|\[[a-z#/@][^\[\]\n]*\]|$))"""
+_ENDPOINT_END = r"""(?=[/?#]|(?:[.!:]+|__?|~~)?(?:[\s"'<>()\]},;`|*]|\[[a-z#/@][^\[\]\n]*\]|$))"""
 _ANNOUNCE_PATH = re.compile(
     rf"""(?:{_ORIGIN}|{_RELATIVE})/(?:{_PATH_SEGMENT}/)*announce(?:\.php)?{_ENDPOINT_END}"""
-    r"""(?:[/?][^\s"'<>\[`|]*)?""",
+    r"""(?:[/?#][^\s"'<>\[`|]*)?""",
     re.I,
 )
 _PRIVATE_QUERY = re.compile(r"""([?&](?:passkey|key|token|api_key|auth|info_hash|torrent_pass)=)[^&\s"'<>\[`|]+""", re.I)
