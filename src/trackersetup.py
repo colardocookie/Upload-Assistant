@@ -192,6 +192,21 @@ JsonDict = dict[str, Any]
 example_config: dict[str, Any]
 
 
+def needs_shared_image_host(tracker: str, config: dict[str, Any]) -> bool:
+    """Keep startup validation and captured screenshot hosting in sync."""
+    name = Meta.canonical_tracker_name(tracker.strip())
+    tracker_class = tracker_class_map.get(name)
+    if name == "PEERGARDEN" or getattr(tracker_class, "local_screenshot_attachments", False):
+        return False
+    if name in {"HDBITS", "PTERCLUB"} and tracker_class:
+        # Validation can run before missing or invalid tracker settings are filtered.
+        settings = config["TRACKERS"].get(name, {})
+        if not isinstance(settings, dict) or (name == "PTERCLUB" and name not in config["TRACKERS"]):
+            return True
+        return not tracker_class(config=config).rehost_images
+    return True
+
+
 def _mark_unconfigured(meta: Meta, tracker_name: str, message: str) -> None:
     """Record why a selected tracker was left out, so results and history still list it as skipped."""
     status = meta.setdefault("tracker_status", {}).setdefault(tracker_name, {})

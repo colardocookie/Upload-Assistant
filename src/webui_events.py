@@ -790,11 +790,11 @@ def publish_tracker_statuses(tracker_status: Mapping[str, Any], *, final: bool =
         status = cast(Mapping[str, Any], raw_status)
         resolved = tracker_status_from_meta(status, final=final, upload_started="upload" in _started_stages)
         if resolved == "success":
-            tracker_result(str(tracker), resolved, link=status.get("torrent_link"), torrent_id=status.get("torrent_id"))
+            tracker_result(str(tracker), resolved, link=status.get("torrent_link"), torrent_id=status.get("torrent_id"), workflow_state=status.get("workflow_state"))
             continue
         if resolved == "pending":
             # Passed the dupe check and approved; the upload result comes later.
-            tracker_result(str(tracker), resolved, message="No potential dupes found" if status.get("dupe") is False else None)
+            tracker_result(str(tracker), resolved, message="No potential dupes found" if status.get("dupe") is False else None, workflow_state=status.get("workflow_state"))
             continue
         message = status.get("status_message") or DEFAULT_STATUS_MESSAGES.get(resolved)
         if resolved == "failed":
@@ -803,4 +803,4 @@ def publish_tracker_statuses(tracker_status: Mapping[str, Any], *, final: bool =
                 str(tracker), resolved, link=status.get("torrent_link"), torrent_id=status.get("torrent_id"), message=message, workflow_state=status.get("workflow_state")
             )
             continue
-        tracker_result(str(tracker), resolved, message=message)
+        tracker_result(str(tracker), resolved, message=message, workflow_state=status.get("workflow_state"))

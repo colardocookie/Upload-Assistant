@@ -21,7 +21,7 @@ def _label(value: Any) -> str:
 
 
 def evidence(row: dict[str, Any]) -> DupeEntry:
-    name = str(row.get("name") or row.get("title") or "")
+    name = str(row.get("name") or row.get("release_name") or row.get("title") or "")
     resolution = re.search(r"\b(2160|1080|720|576|480)p?\b", _label(row.get("resolution") or row.get("res")), re.I) or re.search(r"\b(2160|1080|720|576|480)p\b", name, re.I)
     group = _label(row.get("release_group") or row.get("group"))
     if (
@@ -33,14 +33,29 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
     collection = _label(row.get("collection_type") or row.get("collection"))
     start = _number(row.get("episode_start"))
     end = _number(row.get("episode_end"))
-    if start is None and end is None:
-        # A year may belong to the AniDB title and precede the episode.
-        episode = re.search(r"(?:\s-\s|S\d+E)(\d{1,6})(?:-E?(\d{1,6}))?(?=\s|$|\[)", name, re.I)
-        if episode:
-            start, end = int(episode[1]), int(episode[2] or episode[1])
-    if end is None and collection.lower() not in {"batch", "complete"}:
-        end = start
-    return {
+    # Catalog bounds are often only partially populated. Keep conflicting
+    # evidence across normalization, even when the resulting range looks valid.
+    uncertain = bool(row.get("coverage_uncertain"))
+    for key, bound in (("episode_start", start), ("episode_end", end)):
+        if bound is None and row.get(key) not in (None, ""):
+            uncertain = True
+    for label in (name, row.get("title"), row.get("release_name")):
+        if not isinstance(label, str):
+            continue
+        for episode in re.finditer(r"(?:\s-\sE?|S\d+E|\bE)(\d{1,6})(?:\s*[-\u2013]\s*E?(\d{1,6}))?(?=[\s.\[(]|$)", label, re.I):
+            first, last = int(episode[1]), int(episode[2] or episode[1])
+            if first != last and (start is None) != (end is None):
+                uncertain = True
+            uncertain |= first > last or start not in (None, first) or end not in (None, last)
+            start = min(first, start) if start is not None else first
+            end = max(last, end) if end is not None else last
+    if collection.lower() == "single":
+        if end is None:
+            end = start
+        uncertain |= start != end
+    if collection.lower() == "batch" and start == end:
+        uncertain = True
+    result: DupeEntry = {
         "name": name,
         "anime_id": _number(row.get("anime_id")),
         "res": f"{resolution[1]}p" if resolution else None,
@@ -49,6 +64,9 @@ def evidence(row: dict[str, Any]) -> DupeEntry:
         "episode_start": start,
         "episode_end": end,
     }
+    if uncertain:
+        result["coverage_uncertain"] = True
+    return result
 
 
 def conflicts(dupes: Sequence[DupeInput], meta: Meta) -> list[DupeEntry]:
@@ -66,8 +84,8 @@ def conflicts(dupes: Sequence[DupeInput], meta: Meta) -> list[DupeEntry]:
             continue
         first, last = entry.get("episode_start"), entry.get("episode_end")
         known = start is not None and end is not None and start <= end and first is not None and last is not None and first <= last
-        if (entry.get("collection") or "").lower() == "complete":
-            # A complete collection occupies the entire catalog entry.
+        if entry.get("coverage_uncertain") or (entry.get("collection") or "").lower() == "complete":
+            # Never discard a complete collection or contradictory evidence as disjoint.
             known = False
         same_group = bool(entry.get("group")) and (entry.get("group") or "").casefold() == (meta.tag or "").removeprefix("-").strip("[]").casefold()
         same_resolution = entry.get("res") == meta.resolution

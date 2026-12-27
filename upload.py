@@ -1840,18 +1840,15 @@ async def _process_meta_screens(
             # Remote images can be reviewed in the WebUI.  Replacements and
             # additions remain local until this normal hosting stage, even if
             # the original remote list already satisfies the cutoff.
-            needs_shared_image_host = any(
-                tracker != "PEERGARDEN"
-                and not getattr(tracker_class_map.get(tracker), "local_screenshot_attachments", False)
-                and (tracker not in {"HDBITS", "PTERCLUB"} or not tracker_class_map[tracker](config=config).rehost_images)
-                for tracker in meta.trackers
-            )
+            from src.trackersetup import needs_shared_image_host
+
+            share_captures = any(needs_shared_image_host(tracker, config) for tracker in meta.trackers)
             # Skipping screenshot capture leaves no newly captured frames to host,
             # so skip the capture-dependent upload loop (and minimum-upload cutoff)
             # while still keeping any existing/reused images and reviewed uploads.
-            needs_captured_image_host = needs_shared_image_host and not meta.skip_screens and len(meta.image_list) < cutoff
+            needs_captured_image_host = share_captures and not meta.skip_screens and len(meta.image_list) < cutoff
             needs_review_image_host = "PEERGARDEN" in meta.trackers and bool(reviewed_uploads)
-            needs_reviewed_upload_host = bool(reviewed_uploads) and (needs_shared_image_host or needs_review_image_host)
+            needs_reviewed_upload_host = bool(reviewed_uploads) and (share_captures or needs_review_image_host)
             if (needs_captured_image_host or needs_reviewed_upload_host) and meta.skip_imghost_upload is False and meta.category not in ("GAME", "MUSIC"):
                 # Validate and (if needed) rehost images to tracker-approved hosts before uploading any new screenshots.
                 trackers_with_image_host_requirements = {
@@ -3422,6 +3419,10 @@ async def do_the_thing(base_dir: str) -> None:
             elif isinstance(meta.trackers, list):
                 trackers_list = meta.trackers
                 active_trackers = [t.strip().upper() for t in trackers_list if (t).strip()]
+
+        if active_trackers and isinstance(meta.trackers_remove, str) and meta.trackers_remove:
+            removed = {name.strip().upper() for name in meta.trackers_remove.split(",")}
+            active_trackers = [name for name in active_trackers if name not in removed]
 
         # Get active imghost from meta (parsed from command line)
         active_imghost: str | None = None

@@ -28,7 +28,17 @@ def test_late_dtd_and_entities_refused():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "data", [gzip.compress(XML)[:-4], b"\x1f\x8b\x08\x00" + b"\x00" * 6 + b"\xff" * 32, b"\x1f\x8b" + b"bad header", b"<xml>", b"not xml", b"<animetitles/>"]
+    "data",
+    [
+        gzip.compress(XML)[:-4],
+        b"\x1f\x8b\x08\x00" + b"\x00" * 6 + b"\xff" * 32,
+        b"\x1f\x8b" + b"bad header",
+        b"<xml>",
+        b"not xml",
+        b"<animetitles/>",
+        b'<?xml version="1.0" encoding="nonexistent-charset"?>' + XML,
+        b'<?xml version="1.0" encoding="UTF-8"?>' + XML.replace(b"Title", b"\xff"),
+    ],
 )
 @pytest.mark.parametrize("stale", [False, True])
 async def test_invalid_dump_preserves_stale_and_cools_down(tmp_path, data, stale):
@@ -46,7 +56,11 @@ async def test_invalid_dump_preserves_stale_and_cools_down(tmp_path, data, stale
         for _ in range(2):
             assert await anidb_main_title(3, tmp_path, CONFIG, client=client) == ("Previous" if stale else "")
         assert len(calls) == 1
-        assert json.loads(path.with_suffix(".state").read_text())["retry_after"] > time.time()
+        state = json.loads(path.with_suffix(".state").read_text())
+        assert time.time() < state["retry_after"] <= time.time() + anidb_titles.ANIDB_FAILURE_COOLDOWN_SECONDS
+        assert state["retry_after"] >= state["attempt"] + anidb_titles.ANIDB_FAILURE_COOLDOWN_SECONDS
+        if stale:
+            assert json.loads(path.read_text())["titles"] == {"3": "Previous"}
 
 
 @pytest.mark.asyncio

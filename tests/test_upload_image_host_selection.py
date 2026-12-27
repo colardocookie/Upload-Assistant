@@ -115,3 +115,35 @@ async def test_shared_screenshot_hosting(tmp_path, monkeypatch, debug, trackers,
         hosting.assert_not_awaited()
         assert meta.image_list == []
     assert meta.skip_imghost_upload is False
+
+
+@pytest.mark.parametrize(
+    "active, default, valid",
+    [
+        (None, "ANIMEZ", True),
+        (["animez"], "AITHER", True),
+        (["ANIMEZ", "AITHER"], "ANIMEZ", False),
+        (None, ["ANIMEZ", "AITHER"], False),
+        (["AITHER"], "ANIMEZ", False),
+        (["ANIMEZ", "HDBITS"], "AITHER", True),
+        (["ANIMEZ", "PTERCLUB"], "AITHER", False),
+    ],
+)
+@pytest.mark.parametrize("override", [None, "imgbb"])
+def test_startup_validates_external_keys_for_effective_trackers(active, default, valid, override):
+    from src.configvalidator import validate_config
+
+    config = {"DEFAULT": {"tmdb_api": "mock", "img_host_1": "imgbb", "imgbb_api": ""}, "TRACKERS": {"default_trackers": default}}
+    success, errors, _ = validate_config(config, active, override)
+    assert success is valid, errors
+    assert any("imgbb_api" in error for error in errors) is not valid
+
+
+@pytest.mark.parametrize("target", ["PTERCLUB", "HDBITS"])
+@pytest.mark.parametrize("rehost", [True, False])
+def test_native_host_configuration_is_respected_at_startup(target, rehost):
+    from src.configvalidator import validate_config
+
+    config = {"DEFAULT": {"tmdb_api": "mock", "img_host_1": "imgbb"}, "TRACKERS": {target: {"img_rehost": rehost}}}
+    valid, _, _ = validate_config(config, ["ANIMEZ", target])
+    assert valid is rehost

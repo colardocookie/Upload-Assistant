@@ -155,6 +155,6 @@ async def test_direct_add_handles_conflict_409(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
 
-    await client._add_torrent_direct(fake_qbt, "abc123", {"save_path": "/data"})
+    assert await client._add_torrent_direct(fake_qbt, "abc123", {"save_path": "/data"}) == "existing"  # noqa: S101
 
     assert fake_qbt.add_calls == 1  # noqa: S101

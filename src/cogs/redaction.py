@@ -41,11 +41,23 @@ class PathAwareEncoder(json.JSONEncoder):
 
 
 # Announce paths may carry an opaque credential on either side of /announce.
-_ANNOUNCE_PATH = re.compile(r"""(?P<origin>(?:https?|udp)://[^/\s"'<>]+)?/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>]|$)(?:[/?#][^\s"'<>]*)?""", re.I)
+_ANNOUNCE_PATH = re.compile(
+    r"""(?:(?P<scheme>https?|udp)://(?:[^/\s"'<>]*@)?(?P<host>[^/\s"'<>]+))?"""
+    r"""/(?:[^/\s"'<>?#]+/)*announce(?:\.php)?(?=[/?#\s"'<>)\]},.;:!]|$)(?:[/?#][^\s"'<>]*)?""",
+    re.I,
+)
 
 
 def redact_announces(text: str) -> str:
-    return _ANNOUNCE_PATH.sub(r"\g<origin>/[REDACTED]", text) if "announce" in text.lower() else text
+    def replace(match: re.Match[str]) -> str:
+        origin = f"{match['scheme']}://{match['host']}" if match["scheme"] else ""
+        # Keep surrounding punctuation, but never split a token at an
+        # embedded parenthesis or bracket.
+        path = match[0]
+        trailing = path[len(path.rstrip(")]},.;:!")) :]
+        return origin + "/[REDACTED]" + trailing
+
+    return _ANNOUNCE_PATH.sub(replace, text) if "announce" in text.lower() else text
 
 
 class Redaction:

@@ -114,15 +114,10 @@ def record_gui_event(process_state: dict[str, object], event: Mapping[str, objec
     # A torrent ID or link on a failed result means the site accepted the upload
     # before a later step (e.g. downloading its .torrent) failed; a final
     # snapshot of the same failure may not carry them again.
-    uncertain = tracker.upper() == "ANIMEZ" and event.get("workflow_state") in {
-        "draft_attempted",
-        "draft_uncertain",
-        "draft_created",
-        "publish_uncertain",
-        "published_pending_download",
-        "finalized_verified",
-    }
-    accepted = bool(uncertain or event.get("torrent_id") or event.get("link")) or (status in {"pending", "failed"} and previous_accepted)
+    # AnimeZ only emits workflow states from the first write onwards. Keep
+    # that evidence across pending events, final snapshots and replay.
+    uncertain = tracker.upper() == "ANIMEZ" and bool(event.get("workflow_state"))
+    accepted = bool(uncertain or event.get("torrent_id") or event.get("link")) or previous_accepted
     results[key] = (status, accepted)
 
 

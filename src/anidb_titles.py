@@ -197,7 +197,7 @@ async def _load_anidb_titles(
                 titles = await asyncio.to_thread(parse_anidb_main_titles, raw)
                 if not titles:
                     raise ValueError("No main titles")
-            except (httpx.HTTPError, OSError, EOFError, zlib.error, ParseError, ValueError) as exc:
+            except (httpx.HTTPError, OSError, EOFError, zlib.error, ParseError, LookupError, ValueError) as exc:
                 logger.debug("ANIMEZ: AniDB title dump unavailable (%s)", type(exc).__name__)
                 await asyncio.to_thread(_atomic_json, attempts, {"attempt": now, "retry_after": time.time() + ANIDB_FAILURE_COOLDOWN_SECONDS})
                 return stale

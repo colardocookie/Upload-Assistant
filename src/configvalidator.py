@@ -425,10 +425,12 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
 
     # Determine if Usenet is active (either because USENET is a target tracker, a Usenet tracker class is active, or enabled in config)
     trackers_upper = [t.upper() for t in active_trackers] if active_trackers else []
+    local_only = False
     is_usenet_tracker_active = False
     try:
-        from src.trackersetup import tracker_class_map
+        from src.trackersetup import needs_shared_image_host, tracker_class_map
 
+        local_only = bool(trackers_upper) and not any(needs_shared_image_host(name, config_dict) for name in trackers_upper)
         for t in trackers_upper:
             tracker_class = tracker_class_map.get(t)
             if tracker_class and getattr(tracker_class, "is_usenet", False):
@@ -550,9 +552,9 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
         [ConfigValidationWarning(f"Unknown config section '{section}' - this may be intentional", section=section) for section in config_dict if section not in known_sections]
     )
 
-    # Validate image host API keys
-    default_section = _as_dict(config_dict.get("DEFAULT"))
-    if default_section:
+    # Validate shared hosts only for destinations that can use them. Unknown
+    # destinations (including an unspecified tracker list) retain validation.
+    if default_section and not local_only:
         # Determine which image hosts are active
         active_hosts: list[str] = []
 

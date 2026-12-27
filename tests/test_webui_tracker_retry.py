@@ -515,3 +515,26 @@ def test_retry_replace_client_still_requires_failed_tracker(harness, monkeypatch
     assert submit("FAKE", "qui:0").status_code == 400
     assert submit("FAKE", selection).status_code == 200
     assert launches[-1][0][3:] == [release, "--debug", "--client", selection, "--trackers", "FAKE", "--trackers-pass", "1"]
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_idless_animez_write_survives_session_replay_and_retry_interruption(harness, monkeypatch, terminal):
+    monkeypatch.setattr(tracker_retry, "supported_tracker_names", lambda: {"ANIMEZ", "OTHER"})
+    _, launches, finished_run = harness
+    finished_run("animez", "", ("ANIMEZ", "failed"), ("OTHER", "failed"))
+    assert _retry("animez", ["ANIMEZ", "OTHER"]).status_code == 200
+    process = launches[-1][2]
+    process.stdout.feed(_gui_line(kind="tracker", tracker="ANIMEZ", item=1, status="pending", workflow_state="draft_attempted"))
+    if terminal:
+        process.stdout.feed(_gui_line(kind="tracker", tracker="ANIMEZ", item=1, status="failed", workflow_state="draft_uncertain"))
+        process.stdout.feed(_gui_line(kind="tracker", tracker="ANIMEZ", item=1, status="failed"))
+    process.exit(1)
+    state = webui_session_state.active_processes["animez"]
+    _wait_for(lambda: state.get("finished") is True)
+    replay = {}
+    for event in _logged_events("animez"):
+        if event["type"] == "gui":
+            tracker_retry.record_gui_event(replay, event["data"])
+    assert tracker_retry.failed_trackers(state, 1) == tracker_retry.failed_trackers(replay, 1) == {"OTHER"}
+    assert _retry("animez", ["ANIMEZ"]).status_code == 400
+    assert _retry("animez", ["OTHER"]).status_code == 200

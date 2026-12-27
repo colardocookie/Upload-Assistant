@@ -476,7 +476,7 @@ def classify_video(filename: str) -> tuple[str, int | None, int | None]:
     return "episodes", int(match[1]) if match and match[1] else None, int(match[2]) if match else None
 
 
-def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool) -> dict[str, list[str]]:
+def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool, extras: bool, meta: Meta) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = {"episodes": [], "specials": [], "extras": []}
     numbers: list[int] = []
     seasons: set[int] = set()
@@ -492,6 +492,16 @@ def _classify_files(info: dict[bytes, Any], review: AnimeZTitle, specials: bool,
         raise ValueError("The declared specials or extras do not match the torrent files")
     if len(groups["episodes"]) != review.expected_files:
         raise ValueError(f"Episode coverage conflicts with the torrent: found {len(groups['episodes'])} regular videos for {review.expected_files} expected")
+    if meta.tv_pack:
+        # Some releases use bare episode numbers inside season folders.
+        for path in (info[b"name"].decode(), *groups["episodes"]):
+            seasons.update(int(value) for value in re.findall(r"(?<![a-z0-9])(?:S|Season[ ._-]*)(\d{1,3})(?:E\d+|(?=[\W_]|$))", path, re.I))
+    if seasons and meta.tv_pack:
+        claimed = re.fullmatch(r"S?(\d+)", str(meta.season or meta.season_int or "").strip(), re.I)
+        if (claimed and seasons != {int(claimed[1])}) or (meta.season_int and seasons != {int(meta.season_int)}):
+            raise ValueError("The torrent season conflicts with the claimed season")
+        if not claimed and meta.season:
+            review.unresolved.append("Confirm that the torrent matches the claimed season.")
     if review.coverage:
         start, *ends = map(int, review.coverage.split("-"))
         end = ends[0] if ends else start
@@ -516,6 +526,7 @@ def _input_stamp(job: Path, meta: Meta, torrent: Path, report: Path) -> str:
         "type",
         "source",
         "season",
+        "season_int",
         "episode",
         "tv_pack",
         "tag",
@@ -626,7 +637,7 @@ def prepare(
     files: dict[str, list[str]] = {}
     if not preview or torrent.is_file():
         info = _read_torrent(torrent)[b"info"]
-        files = _classify_files(info, review, specials, extras)
+        files = _classify_files(info, review, specials, extras, meta)
         if len(files["episodes"]) == 1 and b"files" in info and not specials and not extras:
             checks.append("Confirm the single-file folder carries essential information.")
         extensions = {Path(name).suffix.lower() for group in files.values() for name in group}

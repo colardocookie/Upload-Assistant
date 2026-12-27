@@ -193,6 +193,7 @@ async def process_trackers(
             "success",
             link=link,
             torrent_id=status.get("torrent_id"),
+            workflow_state=status.get("workflow_state"),
             message=message if message and "data error" not in message else None,
             duration=duration_value,
         )
@@ -390,6 +391,8 @@ async def process_trackers(
                         if tracker == "ANIMEZ":
                             message = {
                                 "added": "Client accepted the torrent. Seeding unconfirmed.",
+                                "existing": "Torrent already present in client. Seeding unconfirmed.",
+                                "watch_folder": "Copied to watch folder. Client acceptance unconfirmed.",
                                 "not_added": "No client accepted the torrent.",
                                 "error": "Client handoff failed.",
                                 "not_attempted": "Client handoff skipped.",

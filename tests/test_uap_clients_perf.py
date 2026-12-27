@@ -1,3 +1,5 @@
+# ruff: noqa: S101
+
 import asyncio
 import threading
 from collections import Counter
@@ -262,9 +264,10 @@ async def test_sync_injection_offloads_rpc_and_keeps_config_order(tmp_path, monk
         operations.append(kind)
         if kind == "deluge":
             raise RuntimeError("fictional RPC error")
+        return True
 
     for kind in kinds:
-        monkeypatch.setattr(clients, kind, lambda *args, kind=kind: add(kind))
+        monkeypatch.setattr(clients, kind, lambda *_args, kind=kind: add(kind))
 
     await clients.add_to_client(meta, "TEST")
 

@@ -33,6 +33,7 @@ class DupeEntry(TypedDict, total=False):
     collection: str | None
     episode_start: int | None
     episode_end: int | None
+    coverage_uncertain: bool
     needs_review: bool
     size: int | str | None
     files: list[str]

@@ -15,13 +15,13 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, TypedDict, TypeIs, cast
+from typing import Any, Literal, TypedDict, TypeIs, cast
 
 import httpx
 import qbittorrentapi
 from torf import Torrent
 
-from src.cogs.redaction import Redaction
+from src.cogs.redaction import Redaction, redact_announces
 from src.console import logger
 from src.meta import Meta
 from src.torrent_clients.existing_content import (
@@ -325,11 +325,11 @@ class QbittorrentClientMixin:
                     comment_data = {
                         "hash": getattr(torrent, "infohash_v1", ""),
                         "name": getattr(torrent, "name", ""),
-                        "comment": comment,
+                        "comment": redact_announces(comment),
                     }
                     cast(list[dict[str, Any]], torrent_comments).append(comment_data)
 
-                    logger.debug(f"[cyan]Stored comment for torrent: {comment[:100]}...")
+                    logger.debug("[cyan]Stored torrent comment")
 
                     tracker_ids: dict[str, str] = self._extract_tracker_ids_from_comment(comment)
                     meta.set_tracker_ids(tracker_ids)
@@ -480,17 +480,17 @@ class QbittorrentClientMixin:
         add_kwargs: dict[str, Any],
         *,
         strict: bool = False,
-    ) -> None:
+    ) -> Literal["existing"] | None:
         add_attempt = 0
 
-        async def add_direct() -> None:
+        async def add_direct() -> Literal["existing"] | None:
             nonlocal add_attempt
             if add_attempt:
                 with contextlib.suppress(Exception):
                     torrents = await asyncio.to_thread(qbt_client.torrents_info, torrent_hashes=infohash)
                     if torrents:
                         logger.info("[green]Torrent was added to qBittorrent despite the previous connection issue.")
-                        return
+                        return None
 
             add_attempt += 1
             try:
@@ -501,13 +501,15 @@ class QbittorrentClientMixin:
                     torrents = await asyncio.to_thread(qbt_client.torrents_info, torrent_hashes=infohash)
                     if not torrents:
                         raise qbittorrentapi.APIError("qBittorrent returned 'Fails.' when adding torrent")
+                    return "existing"
+                return None
             except qbittorrentapi.Conflict409Error:
                 if strict:
                     raise
                 logger.info("[yellow]Torrent already exists in qBittorrent.")
-                return
+                return "existing"
 
-        await self.retry_qbt_operation(
+        return await self.retry_qbt_operation(
             add_direct,
             "Add torrent to qBittorrent",
             initial_timeout=14.0,
@@ -1052,8 +1054,8 @@ class QbittorrentClientMixin:
         tracker: str,
         cross: bool = False,
         client_name: str = "",
-    ) -> bool | None:
-        """Add `torrent` in seed mode; False on failure, None when skipped by `match_existing_content`."""
+    ) -> bool | Literal["existing"] | None:
+        """Return True for an add, 'existing' for a duplicate, False on failure or None on skip."""
         qbt_proxy_url = ""
         label = client_name or "qBittorrent"
         access: QbitAccess | None = None
@@ -1291,6 +1293,7 @@ class QbittorrentClientMixin:
         logger.debug(f"Content Layout: {content_layout}")
         logger.debug(f"[bold yellow]qBittorrent save path: {save_path}")
 
+        already_present = False
         submission = QbitAdd(await asyncio.to_thread(torrent.dump), save_path, content_layout, qbt_category, tag, cross, True, auto_management)
         try:
             if access.proxy_url:
@@ -1312,7 +1315,7 @@ class QbittorrentClientMixin:
                 if qbt_client is None:
                     raise RuntimeError("qbt_client cannot be None")
                 add_kwargs = submission.direct()
-                await self._add_torrent_direct(qbt_client, torrent.infohash, add_kwargs)
+                already_present = await self._add_torrent_direct(qbt_client, torrent.infohash, add_kwargs) == "existing"
         except _ProxyResponseError as e:
             logger.info(f"[bold red]Failed to add torrent via proxy: {e}")
             if qbt_session:
@@ -1411,7 +1414,7 @@ class QbittorrentClientMixin:
 
         if qbt_session:
             await qbt_session.aclose()
-        return True
+        return "existing" if already_present else True
 
     async def get_pathed_torrents(self, path: str, meta: Meta) -> None:
         try:
@@ -1878,9 +1881,9 @@ class QbittorrentClientMixin:
                     "size": torrent.size,
                     "category": torrent.category,
                     "seeders": torrent.num_complete,
-                    "trackers": tracker_url,
+                    "trackers": _tracker_hostname(tracker_url) if tracker_url else "",
                     "has_working_tracker": has_working_tracker,
-                    "comment": torrent.comment,
+                    "comment": redact_announces(torrent.comment or ""),
                 }
 
                 tracker_id_matches, tracker_found = self._extract_tracker_matches(torrent, tracker_patterns, tracker_priority, has_working_tracker, meta)
@@ -1891,7 +1894,7 @@ class QbittorrentClientMixin:
                 if tracker_found:
                     meta.found_tracker_match = True
 
-                logger.debug(f"[cyan]Stored comment for torrent: {torrent.comment[:100]}...")
+                logger.debug("[cyan]Stored torrent comment")
 
                 torrent_comments.append(match_info)
                 matching_torrents.append(match_info)

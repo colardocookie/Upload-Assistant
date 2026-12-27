@@ -200,7 +200,7 @@ class Clients(QbittorrentClientMixin, RtorrentClientMixin, DelugeClientMixin, Tr
         logger.debug(f"[cyan]DEBUG: Clients to inject into: {inject_clients}[/cyan]")
 
         clients_config = self.config.get("TORRENT_CLIENTS", {})
-        added_to_a_client = False
+        results: set[str] = set()
         for client_name in inject_clients:
             if automatic and (not requested_clients or client_name.startswith("qui:") or clients_config.get(client_name, {}).get("torrent_client") == "qbit"):
                 await self.inject_delay(meta, tracker, client_name)
@@ -214,12 +214,18 @@ class Clients(QbittorrentClientMixin, RtorrentClientMixin, DelugeClientMixin, Tr
 
                 try:
                     added = await inject(self, meta, tracker, cross, torrent, client_name if requested_clients else None, resolved=resolved)
-                    added_to_a_client |= added
+                    # Automatic injection verifies existing torrents and returns
+                    # False for those. Failures raise instead.
+                    if not isinstance(added, bool):
+                        raise RouteHold("Client did not confirm the torrent.")
+                    results.add("added" if added else "existing")
                     outcome = "success"
                 except RouteHold as error:
+                    results.add("error")
                     webui_events.routing_hold(tracker, service, str(error))
                     logger.info(f"[yellow]{tracker}: injection held. {error}")
                 except Exception as error:
+                    results.add("error")
                     webui_events.routing_hold(tracker, service, "Could not verify the route.")
                     # Transport errors may contain a proxy credential or a private URL.
                     logger.info(f"[yellow]{tracker}: injection held. Could not verify the route ({type(error).__name__}).")
@@ -247,10 +253,11 @@ class Clients(QbittorrentClientMixin, RtorrentClientMixin, DelugeClientMixin, Tr
 
             operation_started = time.monotonic()
             try:
-                # qBittorrent reports failures by returning False and skips by returning None; the other clients raise.
-                added = True
+                # Accept only an explicit acknowledgement, never an implicit
+                # None from a client that logged a connection failure.
+                acknowledgement: bool | str = False
                 if torrent_client.lower() == "rtorrent":
-                    await asyncio.to_thread(self.rtorrent, meta.path, torrent_path, torrent, meta, local_path, remote_path, client, tracker)
+                    acknowledgement = await asyncio.to_thread(self.rtorrent, meta.path, torrent_path, torrent, meta, local_path, remote_path, client, tracker)
                 elif torrent_client == "qbit":
                     qbit_result = await self.qbittorrent(
                         meta.path, torrent, local_path, remote_path, client, meta.is_disc, meta.filelist, meta, tracker, cross, client_name=client_name
@@ -258,32 +265,44 @@ class Clients(QbittorrentClientMixin, RtorrentClientMixin, DelugeClientMixin, Tr
                     if qbit_result is None:
                         # match_existing_content "require" found no copy of the files in this client.
                         continue
-                    added = qbit_result
+                    acknowledgement = qbit_result
                 elif torrent_client.lower() in ("deluge", "transmission"):
                     # These clients seed from the parent of the content path, which is wrong
                     # when a one-video folder was turned into a single-file torrent.
                     content_path = single_file_content_path(meta.path, torrent.name, torrent.mode == "singlefile", meta.filelist)
                     if torrent_client.lower() == "deluge":
-                        await asyncio.to_thread(self.deluge, content_path, torrent_path, torrent, local_path, remote_path, client, meta.filelist)
+                        acknowledgement = await asyncio.to_thread(self.deluge, content_path, torrent_path, torrent, local_path, remote_path, client, meta.filelist)
                     else:
-                        await asyncio.to_thread(self.transmission, content_path, torrent, local_path, remote_path, client, meta)
+                        acknowledgement = await asyncio.to_thread(self.transmission, content_path, torrent, local_path, remote_path, client, meta)
                 elif torrent_client.lower() == "watch":
-                    shutil.copy(torrent_path, client["watch_folder"])
+                    folder = Path(client["watch_folder"])
+                    if not folder.is_dir():
+                        raise NotADirectoryError("Watch folder does not exist")
+                    shutil.copy(torrent_path, folder)
+                    acknowledgement = "watch_folder"
+                result = "error"
+                if acknowledgement is True:
+                    result = "added"
+                elif isinstance(acknowledgement, str) and acknowledgement in ("existing", "watch_folder"):
+                    result = acknowledgement
+                results.add(result)
                 await record_event_async(
                     "api",
                     service=client_name,
                     operation="torrent_client_add",
-                    outcome="success" if added else "error",
+                    outcome="error" if result == "error" else "success",
                     duration_ms=(time.monotonic() - operation_started) * 1000,
                 )
-                added_to_a_client = added_to_a_client or added
             except Exception as e:
+                results.add("error")
                 await record_event_async("api", service=client_name, operation="torrent_client_add", outcome="error", duration_ms=(time.monotonic() - operation_started) * 1000)
-                logger.info(f"[bold red]Failed to add torrent to {client_name}: {e}")
+                logger.info(f"[bold red]Failed to add torrent to {client_name}: {type(e).__name__}")
         if not cross and tracker == "ANIMEZ":
             # Client acceptance does not establish that a peer has started seeding.
-            meta.tracker_status.setdefault(tracker, {})["client_status"] = "added" if added_to_a_client else "not_added"
-        if cross and added_to_a_client:
+            meta.tracker_status.setdefault(tracker, {})["client_status"] = next(
+                (state for state in ("added", "existing", "watch_folder", "error") if state in results), "not_added"
+            )
+        if cross and results.intersection({"added", "watch_folder"}):
             # One cross-seed per tracker, however many clients received it.
             await record_event_async("post_upload", service="cross_seed", operation="injected", outcome="success", destination=str(tracker).replace(" ", "").upper())
         return
