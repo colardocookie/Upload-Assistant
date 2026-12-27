@@ -409,6 +409,33 @@ def test_upload_stops_with_fewer_than_six_screenshots(monkeypatch):
     assert meta.tracker_status["SEEDCORE"]["status_message"] == "data error: SeedCore needs 6 screenshots, only 4 were uploaded"
 
 
+def test_apply_tracker_min_screens_raises_default_for_seedcore():
+    import upload
+
+    meta = video(trackers=["SEEDCORE"], screens=4, cutoff=4)
+    upload._apply_tracker_min_screens(meta, {"DEFAULT": {"screens": "4"}})
+    assert meta.screens == 6
+    assert meta.cutoff == 6
+
+    # Explicit zero or skip_screens is respected, and non-SeedCore runs stay at 4.
+    disabled = video(trackers=["SEEDCORE"], screens=0, cutoff=0)
+    upload._apply_tracker_min_screens(disabled, {"DEFAULT": {"screens": "4"}})
+    assert disabled.screens == 0
+
+    other = video(trackers=["AITHER"], screens=4, cutoff=4)
+    upload._apply_tracker_min_screens(other, {"DEFAULT": {"screens": "4"}})
+    assert other.screens == 4
+
+    # Default trackers in config also trigger the 6-screenshot floor when SEEDCORE is not removed.
+    via_default = video(trackers=[], screens=4, cutoff=4)
+    upload._apply_tracker_min_screens(via_default, {"TRACKERS": {"default_trackers": "AITHER,SEEDCORE"}})
+    assert via_default.screens == 6
+
+    removed = video(trackers=[], trackers_remove="SEEDCORE", screens=4, cutoff=4)
+    upload._apply_tracker_min_screens(removed, {"TRACKERS": {"default_trackers": "AITHER,SEEDCORE"}})
+    assert removed.screens == 4
+
+
 def test_claims_match_seedcores_own_type_ids(tmp_path, monkeypatch):
     setup = TrackerSetup(config={})
     monkeypatch.setattr(setup, "_create_tracker_instance", lambda _name: tracker())

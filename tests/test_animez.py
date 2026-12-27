@@ -3037,3 +3037,45 @@ def test_ambiguous_season_folder_requires_review(job, folder):
     write(job / "BASE.torrent", info)
     review = prepare(job, **RECORD, complete=True, episode_count=2, airing="finished")
     assert any("season" in check for check in review["unresolved"])
+
+
+@pytest.mark.asyncio
+async def test_concurrent_manifest_write_does_not_abort_animez_upload(
+    job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any
+):
+    """Unrelated screenshot manifest writes from concurrent trackers must not fail AnimeZ upload."""
+    _, _, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    original_upload_form = AnimeZ.upload_form
+
+    async def concurrent_tracker_upload_form(self: AnimeZ):
+        # Simulate another concurrent tracker registering extra screenshots while ANIMEZ fetches the form.
+        extra = job / "screenshots" / "extra_pack_frame.png"
+        Image.new("RGB", (1920, 1080), (99, 88, 77)).save(extra)
+        screenshot_manifest.register(job.parent.parent, job.name, [extra], "episode_01")
+        return await original_upload_form(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AnimeZ, "upload_form", concurrent_tracker_upload_form)
+        assert await native_tracker.upload(native_job) is True
+    assert native_job.tracker_status["ANIMEZ"]["workflow_state"] == "finalized_verified"
+
+
+@pytest.mark.asyncio
+async def test_modified_torrent_still_blocks_animez_upload(job: Path, native_job: Meta, native_tracker: AnimeZTracker, native_catalog: dict[str, Any], animez_transport: Any):
+    """A genuine change to the reviewed base torrent must still abort upload before draft creation."""
+    _, requests, replies, _ = animez_transport
+    replies["/search"] = httpx.Response(200, json=native_catalog)
+    original_upload_form = AnimeZ.upload_form
+
+    async def mutate_torrent_during_form(self: AnimeZ):
+        info = bencodepy.decode((job / "BASE.torrent").read_bytes())[b"info"]
+        info[b"name"] = b"Different.Episode.02.mkv"
+        write(job / "BASE.torrent", info)
+        return await original_upload_form(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AnimeZ, "upload_form", mutate_torrent_during_form)
+        assert await native_tracker.upload(native_job) is False
+    assert "release files changed" in native_job.tracker_status["ANIMEZ"]["status_message"].lower()
+    assert not any(req.method == "POST" for req in requests)

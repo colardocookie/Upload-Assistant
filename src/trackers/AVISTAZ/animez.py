@@ -210,6 +210,13 @@ def _workflow(job: Path, meta: Meta, state: str, torrent_id: int | None = None) 
     webui_events.tracker_result("ANIMEZ", "pending", workflow_state=state, torrent_id=torrent_id)
 
 
+_REVIEW_LOCK_FIELDS = ("selection", "name", "format", "collection", "episodes", "files", "unresolved", "base", "media_info", "screenshots", "files_stamp")
+
+
+def _review_drift(previous: AnimeZReleaseReview, current: AnimeZReleaseReview) -> list[str]:
+    return [field for field in _REVIEW_LOCK_FIELDS if previous.get(field) != current.get(field)]
+
+
 class AnimeZ:
     """Run an explicitly reviewed job with an injected session and no client handoff."""
 
@@ -384,10 +391,13 @@ class AnimeZ:
             raise ValueError("Supply the AnimeZ form IDs for audio and subtitle languages")
 
         job = job.resolve(strict=True)
-        # Reuse the validated review, checking file stamps again after any form prompts.
+        # Reuse the validated review, rechecking the actual reviewed fields and files after any prompts.
         current = await asyncio.to_thread(prepare, job, **selection, meta=meta, previous=review)
         if review is not None and current is not review:
-            raise AnimeZUploadError("AnimeZ release files changed. Review and confirm the release again")
+            diffs = _review_drift(review, current)
+            if diffs:
+                logger.debug("ANIMEZ: review changed before upload on %s", ", ".join(diffs))
+                raise AnimeZUploadError("AnimeZ release files changed. Review and confirm the release again")
         review = current
         base = job / review["base"]
         output = job / "[ANIMEZ].torrent"

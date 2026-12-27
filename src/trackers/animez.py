@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
@@ -64,6 +65,7 @@ class AnimeZReleaseReview(TypedDict):
     screenshots: list[str]
     catalog: NotRequired[dict[str, Any]]
     input_stamp: NotRequired[str]
+    files_stamp: NotRequired[str]
 
 
 def _read_torrent(path: Path) -> dict[bytes, Any]:
@@ -532,6 +534,19 @@ class MissingScreenshotsError(ValueError):
         self.missing = missing
 
 
+def _files_stamp(job: Path, torrent: Path, report: Path, screenshots: Sequence[str]) -> str:
+    """Stamp only the files AnimeZ will actually submit so unrelated manifest writes do not invalidate a review."""
+    paths = [torrent, report, *(job / "screenshots" / name for name in screenshots)]
+    stamps = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return ""
+        stamps.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    return hashlib.sha256(json.dumps(stamps).encode()).hexdigest()
+
+
 def _input_stamp(job: Path, meta: Meta, torrent: Path, report: Path) -> str:
     """Invalidate reusable local checks whenever relevant metadata or artifacts change."""
     attributes = (
@@ -659,12 +674,21 @@ def prepare(
             checks.append("Verify no better version exists for this OGG/OGM release.")
         if len(extensions) > 1:
             checks.append("Confirm an exception permits mixed containers.")
-    screenshots = select_screenshots(job, meta)
+    screenshots = (
+        list(previous["screenshots"])
+        if previous
+        and (preview or len(previous["screenshots"]) >= 6)
+        and previous.get("files_stamp")
+        and _files_stamp(job, torrent, report, previous["screenshots"]) == previous["files_stamp"]
+        else select_screenshots(job, meta)
+    )
     if not preview and len(screenshots) < 6:
         raise MissingScreenshotsError(6 - len(screenshots))
+    files_stamp = _files_stamp(job, torrent, report, screenshots) if report.is_file() and torrent.is_file() else ""
     return {
         "selection": selection,
         "input_stamp": stamp,
+        "files_stamp": files_stamp,
         "files": files,
         "unresolved": checks,
         "anime_id": anime_id,

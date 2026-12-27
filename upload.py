@@ -2222,6 +2222,34 @@ def _restrict_to_retry_trackers(meta: Meta) -> None:
     meta.trackers = kept
 
 
+_TRACKER_MIN_SCREENSHOTS: dict[str, int] = {
+    "SEEDCORE": 6,
+}
+
+
+def _apply_tracker_min_screens(meta: Meta, config: dict[str, Any]) -> None:
+    """Raise default screenshot capture/cutoff counts when an active tracker requires more."""
+    if meta.category in ("MUSIC", "GAME", "BOOK") or meta.skip_screens:
+        return
+    configured_screens = int(meta.screens or 0)
+    if configured_screens <= 0:
+        return
+    effective_trackers = meta.trackers_for_prep(config)
+    required = 0
+    requiring_tracker = ""
+    for tracker in effective_trackers:
+        minimum = _TRACKER_MIN_SCREENSHOTS.get(tracker, 0)
+        if minimum > required:
+            required = minimum
+            requiring_tracker = tracker
+    if required > configured_screens:
+        meta.screens = required
+        cutoff = int(meta.cutoff or 0)
+        if 0 < cutoff < required:
+            meta.cutoff = required
+        logger.info(f"[cyan]{requiring_tracker}: raising screenshot count from {configured_screens} to {required} to meet {requiring_tracker}'s minimum requirement.[/cyan]")
+
+
 async def process_meta(meta: Meta, base_dir: str) -> bool:
     """Process the metadata for each queued path."""
     _ensure_globals(
@@ -2262,6 +2290,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
         if str(ua).lower() == "true":
             meta.unattended = True
             logger.info("[yellow]Running in Auto Mode")
+    _apply_tracker_min_screens(meta, config)
     prep = Prep(screens=meta.screens, img_host=meta.imghost, config=config, publish_preview=_publish_webui_preview_target)
     webui_events.stage("prep", "start")
     try:
@@ -2354,6 +2383,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
     webui_events.stage("confirm", "done")
     # Edits at the confirmation re-run prep, so apply the retry limit again.
     _restrict_to_retry_trackers(meta)
+    _apply_tracker_min_screens(meta, config)
 
     meta.client_skipped_trackers = []
     if meta.remove_trackers:
