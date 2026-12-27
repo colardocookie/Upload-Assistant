@@ -580,6 +580,16 @@ class _PreviewResolution:
     record: AnimeZRecord | None = None
     collection: str = ""
     needs_prompt: bool = False
+    blocked: bool = False
+
+
+def _preview_display_name(resolution: _PreviewResolution) -> str | None:
+    if resolution.confirmed:
+        return resolution.name or None
+    if resolution.blocked:
+        reason = resolution.note or "Upload blocked by AnimeZ rules"
+        return f"[Blocked: {reason}] {resolution.name}" if resolution.name else f"[Blocked: {reason}]"
+    return f"{PROVISIONAL_PREFIX}{resolution.name}" if resolution.name else None
 
 
 def _best_effort_title(
@@ -1040,7 +1050,7 @@ class AnimeZTracker:
             )
         except (OSError, ValueError) as error:
             formatted, _ = self._provisional_for_record(meta, record, selection["title"], selection.get("episodes") or "")
-            return _PreviewResolution(name=formatted, confirmed=False, note=str(error), record=record)
+            return _PreviewResolution(name=formatted, confirmed=False, blocked=True, note=str(error), record=record)
         review["catalog"] = asdict(record)
         meta.animez_review = dict(review)
         return _PreviewResolution(name=review["name"], confirmed=True, record=record, collection=review["collection"])
@@ -1116,9 +1126,7 @@ class AnimeZTracker:
         if self._preview_prompted:
             self._prompt_result = resolution
             self._prompt_meta = meta
-        if not resolution.name:
-            return None
-        return resolution.name if resolution.confirmed else f"{PROVISIONAL_PREFIX}{resolution.name}"
+        return _preview_display_name(resolution)
 
     async def get_payload_preview(self, meta: Meta) -> payload_preview.TrackerPreview:
         resolution = self._prompt_result if self._prompt_meta is meta and self._prompt_result else await self._resolve_preview(meta, allow_prompt=False)
@@ -1129,12 +1137,16 @@ class AnimeZTracker:
             check_prompt_allowed()
         data: dict[str, Any] = {}
         deferred: dict[str, str] = {}
+        preview_name = _preview_display_name(resolution)
         if resolution.confirmed:
-            preview_name: str | None = resolution.name
             data["name"] = resolution.name
             data["manual_checks"] = meta.animez_review["manual_checks"]
+        elif resolution.blocked:
+            if resolution.name:
+                data["candidate_name"] = resolution.name
+            data["blocked_reason"] = resolution.note or "Upload blocked by AnimeZ rules"
+            deferred["name"] = resolution.note or "Upload blocked by AnimeZ rules"
         else:
-            preview_name = f"{PROVISIONAL_PREFIX}{resolution.name}" if resolution.name else None
             if resolution.name:
                 data["provisional_name"] = resolution.name
             deferred["name"] = resolution.note or "The AnimeZ title is prepared after the AniDB main title and episode coverage are resolved."

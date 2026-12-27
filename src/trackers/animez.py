@@ -642,7 +642,7 @@ def prepare(
     if complete and format_name != "MOVIE" and ((review.coverage and int(review.coverage.split("-")[0]) != 1) or (episode_count and review.expected_files != episode_count)):
         raise ValueError("Complete requires the entire catalog episode range starting at episode 1")
     if episode_count and airing == "finished" and review.coverage and int(review.coverage.split("-")[-1]) > episode_count:
-        raise ValueError("The episode range exceeds the finished AnimeZ catalog entry")
+        raise ValueError(f"Episode range {review.coverage} exceeds finished AnimeZ catalog entry ({episode_count} episodes)")
     checks = review.unresolved
     if format_name in {"SPECIAL", "MUSIC"}:
         checks.append("Confirm that this special content is eligible under the selected catalog entry.")

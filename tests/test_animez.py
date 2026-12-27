@@ -849,13 +849,31 @@ async def test_animez_provisional_preview_fallbacks(job: Path, native_job: Meta,
     ambiguous_preview = await native_tracker.get_payload_preview(native_job)
     assert ambiguous_preview.name == "[Provisional] Example - 00 (2026) [Group]"
 
-    # Rule rejection (finished TV single): visible provisional title with rule note.
+    # Rule rejection (finished TV single): surface the exact block reason instead of [Provisional].
     finished = {"animes": [{**native_catalog["animes"][0], "status": "finished"}], "torrents": []}
     replies["/search"] = httpx.Response(200, json=finished)
     finished_preview = await native_tracker.get_payload_preview(native_job)
-    assert finished_preview.name == "[Provisional] Example - 00 (2026) [Group]"
+    assert finished_preview.name == "[Blocked: Finished TV requires a full season or series pack] Example - 00 (2026) [Group]"
+    assert finished_preview.find("provisional_name") is None
+    blocked_reason = finished_preview.find("blocked_reason")
+    assert blocked_reason is not None and "Finished TV" in str(blocked_reason.value)
     finished_name = finished_preview.find("name")
     assert finished_name is not None and finished_name.kind == "deferred" and "Finished TV" in finished_name.note
+
+    # Rule rejection (multi-cour pack exceeding finished catalog episode count): surface exact range & count.
+    native_job.tv_pack = True
+    native_job.episode = "01-25"
+    cour_split = {"animes": [{**native_catalog["animes"][0], "status": "finished", "episodes": 12}], "torrents": []}
+    replies["/search"] = httpx.Response(200, json=cour_split)
+    cour_name = await native_tracker.get_name(native_job)
+    assert cour_name == "[Blocked: Episode range 01-25 exceeds finished AnimeZ catalog entry (12 episodes)] Example (Season 02) - 01-25 (2026) [Group]"
+    cour_preview = await native_tracker.get_payload_preview(native_job)
+    assert cour_preview.name == cour_name
+    assert cour_preview.find("provisional_name") is None
+    cour_reason = cour_preview.find("blocked_reason")
+    assert cour_reason is not None and "01-25" in str(cour_reason.value) and "12 episodes" in str(cour_reason.value)
+    native_job.tv_pack = False
+    native_job.episode = "00"
 
     # Missing MediaInfo file during preview: falls back to meta.mediainfo without hiding the title.
     (job / "MEDIAINFO_CLEANPATH.txt").unlink()
