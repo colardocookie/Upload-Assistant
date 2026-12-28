@@ -91,7 +91,9 @@ After publication the adapter downloads the torrent through the same session, re
 1. Put your AnimeZ cookie export at `/state/data/cookies/ANIMEZ.txt`. Set `TRACKERS["ANIMEZ"]["announce_url"]` to your personal AnimeZ announce URL in the UA config.
 2. Select **AnimeZ** in the WebUI or use `--trackers ANIMEZ` with your release. UA matches the AnimeZ catalog using the release's MyAnimeList ID and searches for duplicates. If UA can't find the MAL ID during prep, set it with `--mal`.
 3. Check the catalog entry, title, coverage and warnings before confirming. For a dry run use `--debug`. Debug uses a local provisional title and skips member-site writes. AnimeZ accepts local screenshots directly. UA applies `--trackers-remove` to the explicit or default tracker list before checking image host credentials. No external image host is required when only AnimeZ remains.
-4. Review potential duplicates even if an existing name lacks a season, source or resolution. UA combines matches from the initial and preferred-title searches by torrent ID and checks again after a scheduled wait. UA checks the title against the reported episode range and checks the catalog again before an unattended submission. Overlap, inconsistent episode data or uncertain group ownership requires review. A generic duplicate override cannot approve it unattended.
+4. UA checks the torrent listing for the selected AnimeZ entry, including additional pages. A matching complete release from the same group at the same resolution and rip type blocks the upload. If UA cannot verify the listing or finds new conflicts before drafting, it stops for a fresh check. The title screen shows release-specific warnings. The full checklist stays in the review details.
+
+   Review potential duplicates even if an existing name lacks a season, source or resolution. UA merges results by torrent ID and checks again after a scheduled wait and before creating a draft. Overlap, inconsistent episode data or uncertain group ownership requires review. A generic duplicate override cannot approve it unattended.
 
 ### What the confirmation covers
 
