@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, TypeIs
 from typing import cast as typing_cast
 
 import anitopy
@@ -103,6 +103,8 @@ class TmdbManager:
         final_attempt: bool | None = None,
         new_category: str | None = None,
         unattended: bool = False,
+        *,
+        base_dir: str = "",
     ) -> tuple[int, str]:
         return await get_tmdb_id(
             filename=filename,
@@ -116,6 +118,7 @@ class TmdbManager:
             final_attempt=final_attempt,
             new_category=new_category,
             unattended=unattended,
+            base_dir=base_dir,
         )
 
     async def tmdb_other_meta(
@@ -263,8 +266,8 @@ class TmdbManager:
             target_language=target_language,
         )
 
-    async def set_tmdb_metadata(self, meta: Meta, filename: str | None = None) -> None:
-        return await set_tmdb_metadata(meta=meta, filename=filename)
+    async def set_tmdb_metadata(self, meta: Meta, filename: str | None = None, *, imdb_search: asyncio.Task[int] | None = None) -> None:
+        return await set_tmdb_metadata(meta=meta, filename=filename, imdb_search=imdb_search)
 
     async def get_tmdb_localized_data(
         self,
@@ -409,6 +412,53 @@ async def get_tmdb_from_imdb(
     return category, tmdb_id, original_language, filename_search
 
 
+def _valid_search_results(rows: object) -> TypeIs[list[dict[str, Any]]]:
+    if not isinstance(rows, list):
+        return False
+    for row in typing_cast(list[object], rows):
+        if not isinstance(row, dict):
+            return False
+        result_id = typing_cast(dict[str, Any], row).get("id")
+        if type(result_id) is not int or result_id <= 0:
+            return False
+    return True
+
+
+async def _search_title_results(
+    filename: str,
+    year: str | int | None,
+    category: str,
+    cache: MetadataCache | None,
+    *,
+    retry: bool,
+) -> list[dict[str, Any]]:
+    """Reuse provider results only. Title scoring and interactive choices are per release."""
+    url = f"{TMDB_BASE_URL}/search/{category.lower()}"
+    params = {"query": filename, "language": "en-US", "include_adult": "true"}
+    if year:
+        params["year" if category == "MOVIE" else "first_air_date_year"] = str(year)
+
+    key = json.dumps([url, params], sort_keys=True)
+    if cache is not None:
+        cached = await cache.get("tmdb", "search", key)
+        if not is_cache_miss(cached) and _valid_search_results(cached):
+            return cached
+
+    if retry:
+        await asyncio.sleep(1)
+    logger.debug(f"[green]Searching TMDb for {category}:[/] [cyan]{filename}[/cyan] (Year: {year})")
+    async with httpx.AsyncClient() as client:
+        response = await client.get(url, params={"api_key": tmdb_api_key, **params})
+        response.raise_for_status()
+        payload = response.json()
+    rows: object = typing_cast(dict[str, Any], payload).get("results") if isinstance(payload, dict) else None
+    if not _valid_search_results(rows):
+        raise ValueError("Invalid TMDb search results")
+    if cache is not None:
+        await cache.set("tmdb", "search", key, rows, negative=not rows)
+    return rows
+
+
 async def get_tmdb_id(
     filename: str,
     search_year: str | int | None,
@@ -421,7 +471,10 @@ async def get_tmdb_id(
     final_attempt: bool | None = None,
     new_category: str | None = None,
     unattended: bool = False,
+    *,
+    base_dir: str = "",
 ) -> tuple[int, str]:
+    cache = cache_for(base_dir, {"DEFAULT": default_config}) if base_dir else None
     search_results: dict[str, Any] = {"results": []}
     category_value = category.get("category", "MOVIE") if isinstance(category, dict) else category
     category_str: str = str(new_category or category_value or "MOVIE")
@@ -429,8 +482,7 @@ async def get_tmdb_id(
     category = category_str
     if final_attempt is None:
         final_attempt = False
-    if attempted:
-        await asyncio.sleep(1)  # Whoa baby, slow down
+    initial_retry = bool(attempted)
 
     async def search_tmdb_id(
         filename: str,
@@ -441,56 +493,19 @@ async def get_tmdb_id(
         debug: bool = False,
         secondary_title: str | None = None,
         path: str | None = None,
-        final_attempt: bool | None = None,
         new_category: str | None = None,
         unattended: bool = False,
     ) -> tuple[int, str]:
+        nonlocal initial_retry
         _ = untouched_filename
         _ = path
-        search_results: dict[str, Any] = {"results": []}
-        original_category = category
-        category = new_category or original_category
-        if final_attempt is None:
-            final_attempt = False
-        if attempted:
-            await asyncio.sleep(1)  # Whoa baby, slow down
-        async with httpx.AsyncClient() as client:
+        category = new_category or category
+        if category in ("MOVIE", "TV"):
             try:
-                # Primary search attempt with year
-                if category == "MOVIE":
-                    logger.debug(f"[green]Searching TMDb for movie:[/] [cyan]{filename}[/cyan] (Year: {search_year})")
-
-                    params: dict[str, Any] = {"api_key": tmdb_api_key, "query": filename, "language": "en-US", "include_adult": "true"}
-
-                    if search_year:
-                        params["year"] = str(search_year)
-
-                    response = await client.get(f"{TMDB_BASE_URL}/search/movie", params=params)
-                    try:
-                        response.raise_for_status()
-                        search_results = typing_cast(dict[str, Any], response.json())
-                    except Exception:
-                        logger.info(f"[bold red]Failure with primary movie search: {response.status_code}[/bold red]")
-
-                elif category == "TV":
-                    logger.debug(f"[green]Searching TMDb for TV show:[/] [cyan]{filename}[/cyan] (Year: {search_year})")
-
-                    params: dict[str, Any] = {"api_key": tmdb_api_key, "query": filename, "language": "en-US", "include_adult": "true"}
-
-                    if search_year:
-                        params["first_air_date_year"] = str(search_year)
-
-                    response = await client.get(f"{TMDB_BASE_URL}/search/tv", params=params)
-                    try:
-                        response.raise_for_status()
-                        search_results = typing_cast(dict[str, Any], response.json())
-                    except Exception:
-                        logger.info(f"[bold red]Failed with primary TV search: {response.status_code}[/bold red]")
-
-                logger.debug(f"[yellow]TMDB search results (primary): {json.dumps(search_results.get('results', [])[:4], indent=2)}[/yellow]")
-
-                # Check if results were found
-                results = typing_cast(list[dict[str, Any]], search_results.get("results", []))
+                retry = initial_retry or bool(attempted)
+                initial_retry = False
+                results = await _search_title_results(filename, search_year, category, cache, retry=retry)
+                logger.debug(f"[yellow]TMDB search results (primary): {json.dumps(results[:4], indent=2)}[/yellow]")
                 if results:
                     # Filter results by year if search_year is provided
                     if search_year:
@@ -803,8 +818,10 @@ async def get_tmdb_id(
                                 logger.info("\n[bold red]Search cancelled by user.[/bold red]")
                                 sys.exit(0)
 
+            except httpx.HTTPStatusError as exc:
+                logger.info(f"[bold red]Failed with primary {category} search: {exc.response.status_code}[/bold red]")
             except Exception:
-                search_results = {"results": []}  # Reset search_results on exception
+                logger.debug(f"Unable to resolve TMDb {category} search results")
 
         return 0, category
 
@@ -982,6 +999,19 @@ async def get_tmdb_id(
     return tmdb_id, category
 
 
+def _confirmed_movie_link(movie: dict[str, Any], external: dict[str, Any] | None, response: object) -> bool:
+    if not isinstance(response, dict) and (not isinstance(response, httpx.Response) or not response.is_success):
+        return False
+    imdb_id = movie.get("imdb_id")
+    if not isinstance(imdb_id, str) or not re.fullmatch(r"tt[0-9]{7,10}", imdb_id) or not int(imdb_id[2:]):
+        return False
+    if not isinstance(external, dict) or external.get("imdb_id") != imdb_id:
+        return False
+    # Animation can be identified as anime during enrichment, even without a MAL ID.
+    genres = typing_cast(list[dict[str, Any]], movie.get("genres") or [])
+    return not any(item.get("id") == 16 or str(item.get("name", "")).lower() == "animation" for item in genres)
+
+
 async def tmdb_other_meta(
     tmdb_id: int | None,
     path: str | None = None,
@@ -1002,6 +1032,7 @@ async def tmdb_other_meta(
     base_dir: str = "",
     config: dict[str, Any] | None = None,
     manual_season: str | int | None = None,
+    imdb_search: asyncio.Task[int] | None = None,
 ) -> dict[str, Any]:
     """
     Fetch metadata from TMDB for a movie or TV show.
@@ -1128,16 +1159,6 @@ async def tmdb_other_meta(
                 tmdb_imdb_id = int(main_imdb_id)
             if media_data.get("release_date"):
                 release_date = media_data["release_date"]
-            if quickie_search or not imdb_id:
-                imdb_id_str = str(media_data.get("imdb_id", "")).replace("tt", "")
-                if imdb_id_str and imdb_id_str.isdigit():
-                    if imdb_id and int(imdb_id_str) != imdb_id:
-                        imdb_mismatch = True
-                        mismatched_imdb_id = int(imdb_id_str)
-                        imdb_id = original_imdb_id
-                else:
-                    imdb_id = original_imdb_id
-
             tmdb_type = "Movie"
         else:  # TV show
             title = media_data["name"]
@@ -1214,12 +1235,27 @@ async def tmdb_other_meta(
         credits_data: Any = credits_embedded if credits_embedded is not None else fetched_responses.get("credits")
         logo_data: Any = logo_embedded if logo_embedded is not None else fetched_responses.get("images")
 
-        # Process external IDs
+        # A pending movie search can only be superseded by matching links from both endpoints.
+        external = None
         if isinstance(external_data, Exception):
             logger.info("[bold red]Failed to fetch external IDs[/bold red]")
         else:
             try:
                 external = external_data if isinstance(external_data, dict) else typing_cast(dict[str, Any], external_data.json())  # type: ignore
+            except Exception:
+                logger.info("[bold red]Failed to process external IDs[/bold red]")
+
+        if imdb_search is not None and (imdb_search.done() or not _confirmed_movie_link(media_data, external, external_data)):
+            original_imdb_id = imdb_id = await imdb_search
+
+        if category == "MOVIE" and (quickie_search or not imdb_id):
+            imdb_id_str = str(media_data.get("imdb_id", "")).replace("tt", "")
+            if imdb_id and imdb_id_str.isdigit() and int(imdb_id_str) != imdb_id:
+                imdb_mismatch = True
+                mismatched_imdb_id = int(imdb_id_str)
+
+        if external is not None:
+            try:
                 linked_imdb_id = str(external.get("imdb_id") or "").removeprefix("tt")
                 if linked_imdb_id.isdigit():
                     tmdb_imdb_id = int(linked_imdb_id)
@@ -2166,7 +2202,7 @@ async def get_tmdb_translations(
             return ""
 
 
-async def set_tmdb_metadata(meta: Meta, filename: str | None = None) -> None:
+async def set_tmdb_metadata(meta: Meta, filename: str | None = None, *, imdb_search: asyncio.Task[int] | None = None) -> None:
     if not meta.edit:
         # if we have these fields already, we probably got them from a multi id searching
         # and don't need to fetch them again
@@ -2175,6 +2211,9 @@ async def set_tmdb_metadata(meta: Meta, filename: str | None = None) -> None:
     else:
         # if we're in that blasted edit mode, ignore any previous set data and get fresh
         tmdb_metadata_populated = False
+
+    if tmdb_metadata_populated and imdb_search is not None:
+        meta.imdb_id = await imdb_search
 
     if not tmdb_metadata_populated:
         max_attempts = 2
@@ -2201,6 +2240,7 @@ async def set_tmdb_metadata(meta: Meta, filename: str | None = None) -> None:
                     base_dir=meta.base_dir,
                     manual_season=meta.manual_season,
                     config=default_config,
+                    imdb_search=imdb_search,
                 )
 
                 if tmdb_metadata and all(tmdb_metadata.get(field) for field in ["title", "year"]):
@@ -2216,6 +2256,8 @@ async def set_tmdb_metadata(meta: Meta, filename: str | None = None) -> None:
                 else:
                     raise ValueError(error_msg)
             except Exception as e:
+                if imdb_search is not None and imdb_search.done():
+                    imdb_search.result()  # Propagate an IMDb failure without retrying TMDb.
                 error_msg = f"TMDB metadata retrieval failed for ID {meta.tmdb_id}: {e!s}"
                 logger.debug(f"[bold red]{error_msg}[/bold red]")
                 if attempt < max_attempts:

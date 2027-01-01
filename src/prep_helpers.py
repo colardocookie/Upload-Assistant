@@ -1006,10 +1006,8 @@ async def validate_media(_prep_instance: Any, meta: Meta) -> None:
             logger.info(f"[red]MediaInfo validation failed: {e!s}[/red]")
             raise
         if not valid_mi:
-            logger.info("[red]MediaInfo validation failed. This file does not contain (Unique ID).")
+            logger.warning("[red]MediaInfo validation failed. This file does not contain (Unique ID).")
             meta.valid_mi = False
-            if not meta.unattended:
-                await asyncio.sleep(2)
 
     media: dict[str, Any] = {}
     if _is_str_dict(meta.mediainfo):
@@ -1166,6 +1164,17 @@ def _log_arr_ids(source: str, ids: Mapping[str, Any]) -> None:
 def _should_lookup_torrent_properties(meta: Meta, ids: dict[str, Any] | None) -> bool:
     """Avoid repeating a client lookup after a reusable torrent was resolved."""
     return bool(meta.infohash is not None and not meta.base_torrent_created and not meta.we_checked_them_all and not meta.reuse_torrent_path and not ids)
+
+
+def _can_overlap_movie_search(meta: Meta) -> bool:
+    return (
+        meta.category == "MOVIE"
+        and _to_int(meta.tmdb_id) > 0
+        and not (meta.edit or meta.anime or meta.mal_id or meta.tvdb_id or meta.tvmaze_id or meta.imdb_info or meta.imdb_mismatch)
+        and not (meta.tvdb_series_name or meta.tmdb_imdb_id or meta.tvdb_imdb_id or meta.mismatched_imdb_id)
+        and not (meta.imdb_manual or meta.tmdb_manual or meta.tvdb_manual or meta.tvmaze_manual or meta.mal_manual)
+        and "subsplease" not in meta.uuid.lower()
+    )
 
 
 async def search_metadata(
@@ -1432,6 +1441,7 @@ async def search_metadata(
     unattended = not (not meta.unattended or (meta.unattended and meta.unattended_confirm))
     debug = bool(meta.debug)
 
+    fetched_tmdb_id = 0
     # run a search to find tmdb and imdb ids if we don't have them
     if int(meta.tmdb_id or 0) == 0 and int(meta.imdb_id or 0) == 0 and meta.category not in ("BOOK", "GAME", "XXX"):
         detected_year = meta.search_year or meta.year if meta.category == "TV" else meta.year or meta.search_year
@@ -1447,14 +1457,13 @@ async def search_metadata(
                 attempted=0,
                 debug=debug,
                 secondary_title=meta.secondary_title,
+                base_dir=meta.base_dir,
                 unattended=unattended,
             )
         )
-        if meta.no_imdb:
-            tmdb_result = await tmdb_task
-            imdb_result = 0
-        else:
-            imdb_task: asyncio.Task[int] = asyncio.create_task(
+        imdb_task: asyncio.Task[int] | None = None
+        if not meta.no_imdb:
+            imdb_task = asyncio.create_task(
                 imdb_manager.search_imdb(
                     filename,
                     year_value,
@@ -1468,13 +1477,24 @@ async def search_metadata(
                     config=prep_instance.config,
                 )
             )
-            tmdb_result, imdb_result = await asyncio.gather(tmdb_task, imdb_task)
-        tmdb_id, category = tmdb_result
-        meta.category = category
-        meta.tmdb_id = _to_int(tmdb_id)
-        meta.imdb_id = _to_int(imdb_result)
-        meta.quickie_search = True
-        meta.no_ids = True
+        try:
+            tmdb_id, category = await tmdb_task
+            meta.category = category
+            meta.tmdb_id = _to_int(tmdb_id)
+            meta.quickie_search = True
+            meta.no_ids = True
+            if imdb_task is None:
+                meta.imdb_id = 0
+            elif not imdb_task.done() and category_pref == "MOVIE" and _can_overlap_movie_search(meta):
+                # TMDb's two movie responses can confirm the IMDb ID before a slow title search finishes.
+                await prep_instance.tmdb_manager.set_tmdb_metadata(meta, filename, imdb_search=imdb_task)
+                fetched_tmdb_id = _to_int(meta.tmdb_id)
+            else:
+                meta.imdb_id = _to_int(await imdb_task)
+        finally:
+            if imdb_task is not None:
+                imdb_task.cancel()
+                await asyncio.gather(imdb_task, return_exceptions=True)
 
     # If we have an IMDb ID but no TMDb ID, fetch TMDb ID from IMDb
     if int(meta.imdb_id or 0) != 0 and int(meta.tmdb_id or 0) == 0 and meta.category not in ("BOOK", "GAME", "XXX"):
@@ -1518,8 +1538,7 @@ async def search_metadata(
         meta = await prep_instance.metadata_searching_manager.imdb_tmdb(meta, filename)
 
     # we should have tmdb id one way or another, so lets get data if needed
-    fetched_tmdb_id = 0
-    if _to_int(meta.tmdb_id) != 0:
+    if _to_int(meta.tmdb_id) != 0 and not fetched_tmdb_id:
         await prep_instance.tmdb_manager.set_tmdb_metadata(meta, filename)
         fetched_tmdb_id = _to_int(meta.tmdb_id)
         if meta.no_imdb:
@@ -1962,10 +1981,8 @@ async def finalize_metadata(
         if not meta.is_disc and meta.type in ["ENCODE"] and meta.video_codec not in ["AV1"]:
             valid_mi_settings = validate_mediainfo(meta, settings=True)
             if not valid_mi_settings:
-                logger.info("[red]MediaInfo validation failed. This file does not contain encode settings.")
+                logger.warning("[red]MediaInfo validation failed. This file does not contain encode settings.")
                 meta.valid_mi_settings = False
-                if not meta.unattended:
-                    await asyncio.sleep(2)
 
         meta.stream = await prep_instance.stream_optimized(meta.stream)
 

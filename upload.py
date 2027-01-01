@@ -2725,10 +2725,13 @@ def get_local_version(version_file: str | Path) -> str | None:
         return None
 
 
-def get_remote_version(url: str) -> tuple[str | None, str | None]:
+async def get_remote_version(url: str) -> tuple[str | None, str | None]:
     """Fetches the latest version information from the remote repository."""
+    import httpx
+
     try:
-        response = requests.get(url, timeout=30)
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            response = await client.get(url)
         if response.status_code == 200:
             content = response.text
             match = re.search(r'__version__\s*=\s*"([^"]+)"', content)
@@ -2738,7 +2741,7 @@ def get_remote_version(url: str) -> tuple[str | None, str | None]:
             return None, None
         logger.error(f"[red]Failed to fetch remote version file. Status code: {response.status_code}")
         return None, None
-    except requests.RequestException as e:
+    except httpx.HTTPError as e:
         logger.info(f"[red]An error occurred while fetching the remote version file: {e}")
         return None, None
 
@@ -2814,8 +2817,7 @@ def extract_changelog(content: str, to_version: str) -> str | None:
     return None
 
 
-async def update_notification() -> str:
-    version_file = CODE_DIR / "src" / "version.py"
+async def update_notification(local_version: str | None = None) -> str:
     remote_version_url = "https://raw.githubusercontent.com/wastaken7/Upload-Assistant/master/src/version.py"
 
     notice = config["DEFAULT"].get("update_notification", True)
@@ -2827,7 +2829,8 @@ async def update_notification() -> str:
         logger.warning("[yellow]Invalid update_notification_cache_hours; using 4 hours.[/yellow]")
         cache_hours = 4.0
 
-    local_version = get_local_version(version_file)
+    if local_version is None:
+        local_version = get_local_version(CODE_DIR / "src" / "version.py")
     if not local_version:
         return ""
 
@@ -2838,7 +2841,7 @@ async def update_notification() -> str:
     if cached_response:
         remote_version, remote_content = cached_response
     else:
-        remote_version, remote_content = await asyncio.to_thread(get_remote_version, remote_version_url)
+        remote_version, remote_content = await get_remote_version(remote_version_url)
         if remote_version and remote_content:
             _write_update_notification_cache(remote_version, remote_content)
     if not remote_version:
@@ -2850,7 +2853,6 @@ async def update_notification() -> str:
         if verbose and remote_content:
             changelog = extract_changelog(remote_content, remote_version)
             if changelog:
-                await asyncio.sleep(1)
                 logger.info(f"{changelog}")
             else:
                 logger.info("[yellow]Changelog not found between versions.[/yellow]")
@@ -3294,29 +3296,25 @@ async def do_the_thing(base_dir: str) -> None:
 
     from src.prowlarr import ProwlarrError, apply_prowlarr_credentials, configured_prowlarr, fetch_prowlarr_credentials
 
-    # Both are network round trips that do not depend on each other. They run
-    # after stdin is read, so a paste prompt never waits on them.
-    update_check = asyncio.create_task(update_notification())
-    try:
-        if prowlarr_connection := configured_prowlarr(config):
-            _ensure_globals("tracker_class_map")
-            prowlarr_started = time.monotonic()
-            try:
-                report = await asyncio.to_thread(
-                    fetch_prowlarr_credentials,
-                    prowlarr_connection[0],
-                    prowlarr_connection[1],
-                    set(tracker_class_map),
-                )
-                applied = apply_prowlarr_credentials(config, report)
-                await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="success", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
-                logger.debug(f"[green]Prowlarr supplied fallback credentials for {len(applied)} tracker(s).[/green]")
-            except ProwlarrError as exc:
-                await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="error", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
-                logger.warning(f"[yellow]Prowlarr credential fallback unavailable: {exc}[/yellow]")
-    finally:
-        current_version = await update_check
+    if prowlarr_connection := configured_prowlarr(config):
+        _ensure_globals("tracker_class_map")
+        prowlarr_started = time.monotonic()
+        try:
+            report = await asyncio.to_thread(
+                fetch_prowlarr_credentials,
+                prowlarr_connection[0],
+                prowlarr_connection[1],
+                set(tracker_class_map),
+            )
+            applied = apply_prowlarr_credentials(config, report)
+            await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="success", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
+            logger.debug(f"[green]Prowlarr supplied fallback credentials for {len(applied)} tracker(s).[/green]")
+        except ProwlarrError as exc:
+            await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="error", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
+            logger.warning(f"[yellow]Prowlarr credential fallback unavailable: {exc}[/yellow]")
 
+    current_version = get_local_version(CODE_DIR / "src" / "version.py") or ""
+    update_check: asyncio.Task[str] | None = None
     meta.ua_name = "Upload-Assistant"
     meta.current_version = current_version
 
@@ -3459,6 +3457,11 @@ async def do_the_thing(base_dir: str) -> None:
 
         if not meta.path:
             exit(0)
+
+        # The WebUI checks for releases via /api/update_status. Only standalone
+        # uploads need a notice, and preparation needs just the local version.
+        if webui_roots is None and not _is_webui_mode and current_version and config["DEFAULT"].get("update_notification", True):
+            update_check = asyncio.create_task(update_notification(current_version))
 
         _ensure_globals(
             "FfmpegBinaryManager",
@@ -3847,6 +3850,10 @@ async def do_the_thing(base_dir: str) -> None:
         cleanup_manager.reset_terminal()
 
     finally:
+        if update_check is not None:
+            # A short run should not wait for an optional network request.
+            update_check.cancel()
+            await asyncio.gather(update_check, return_exceptions=True)
         current_release_log_path.set(None)
         if not sys.stdin.closed:
             cleanup_manager.reset_terminal()

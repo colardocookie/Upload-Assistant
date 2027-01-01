@@ -221,3 +221,23 @@ async def test_known_service_does_not_require_confirmation(prep, service_prompt,
 
     assert (meta.service, meta.service_longname) == ("NF", "Netflix")
     service_prompt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_media_fields_warn_without_delaying_prep(prep, monkeypatch):
+    video = "Example.Movie.2025.1080p.BluRay.x264-GROUP.mkv"
+    meta = metadata(path=video, filelist=[video], category="MOVIE", type="ENCODE", unattended=False)
+    monkeypatch.setattr(prep_helpers, "get_source", AsyncMock(return_value=("BluRay", "ENCODE")))
+    sleep = AsyncMock()
+    monkeypatch.setattr(prep_helpers.asyncio, "sleep", sleep)
+    warning = Mock()
+    monkeypatch.setattr(prep_helpers.logger, "warning", warning)
+
+    await prep_helpers.validate_media(prep, meta)
+    await finalize_service(prep, meta)
+
+    assert meta.valid_mi is False
+    assert meta.valid_mi_settings is False
+    assert any("Unique ID" in call.args[0] for call in warning.call_args_list)
+    assert any("encode settings" in call.args[0] for call in warning.call_args_list)
+    sleep.assert_not_awaited()

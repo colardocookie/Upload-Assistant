@@ -47,6 +47,30 @@ class TrackerDataManager:
     def get_tracker_config(self, tracker_name: str) -> Mapping[str, Any]:
         return self.trackers_config.get(tracker_name, MappingProxyType({}))
 
+    @staticmethod
+    def _torrent_cache_key(tracker_id: str, meta: Meta, skip_tracker_descriptions: bool) -> str:
+        return json.dumps(
+            {
+                "id": tracker_id,
+                "description_cleanup": 2,  # Cached patches include the already-cleaned description.
+                "is_disc": bool(meta.is_disc),
+                "keep_images": bool(meta.keep_images),
+                "skip_descriptions": skip_tracker_descriptions,
+            },
+            sort_keys=True,
+        )
+
+    async def _cached_tracker_metadata(self, tracker_name: str, meta: Meta, skip_tracker_descriptions: bool) -> dict[str, Any] | None:
+        tracker_id = (meta.get_tracker_id(tracker_name) or "").strip()
+        if not tracker_id:
+            return None
+        cache = tracker_metadata_cache_for(meta.base_dir, self.config)
+        key = self._torrent_cache_key(tracker_id, meta, skip_tracker_descriptions)
+        value = await cache.get(tracker_name.lower(), "torrent", key)
+        if is_cache_miss(value) or not _is_str_dict(value) or not isinstance(value.get("match"), bool) or not _is_str_dict(value.get("metadata")):
+            return None
+        return value
+
     async def update_metadata_from_explicit_tracker(
         self,
         tracker_name: str,
@@ -57,6 +81,7 @@ class TrackerDataManager:
         skip_tracker_descriptions: bool,
         *,
         use_cache: bool = True,
+        cache_checked: bool = False,
     ) -> tuple[Meta, bool]:
         """Reuse a cached tracker response only when the user supplied a torrent ID."""
         tracker_id = (meta.get_tracker_id(tracker_name) or "").strip()
@@ -65,27 +90,14 @@ class TrackerDataManager:
                 tracker_name, tracker_instance, meta, search_term, search_file_folder, skip_tracker_descriptions
             )
 
-        cache = tracker_metadata_cache_for(meta.base_dir, self.config)
-        cache_key = json.dumps(
-            {
-                "id": tracker_id,
-                "description_cleanup": 2,  # Cached patches include the already-cleaned description.
-                "is_disc": bool(meta.is_disc),
-                "keep_images": bool(meta.keep_images),
-                "skip_descriptions": skip_tracker_descriptions,
-            },
-            sort_keys=True,
-        )
-        cached = await cache.get(tracker_name.lower(), "torrent", cache_key) if use_cache else None
-        if use_cache and not is_cache_miss(cached) and _is_str_dict(cached):
-            cached_dict = cached
-            cached_metadata = cached_dict.get("metadata")
-            if _is_str_dict(cached_metadata):
-                meta.update(cached_metadata)
-            match = bool(cached_dict.get("match", False))
-            logger.debug(f"[cyan]{tracker_name}: using cached metadata for torrent ID {tracker_id}.[/cyan]")
-            return meta, match
+        if use_cache and not cache_checked:
+            cached = await self._cached_tracker_metadata(tracker_name, meta, skip_tracker_descriptions)
+            if cached is not None:
+                meta.update(cached["metadata"])
+                logger.debug(f"[cyan]{tracker_name}: using cached metadata for torrent ID {tracker_id}.[/cyan]")
+                return meta, bool(cached["match"])
 
+        cache_key = self._torrent_cache_key(tracker_id, meta, skip_tracker_descriptions)
         before = meta.to_dict()
         updated_meta, match = await self.tracker_meta_manager.update_metadata_from_tracker(
             tracker_name, tracker_instance, meta, search_term, search_file_folder, skip_tracker_descriptions, torrent_id=tracker_id
@@ -93,6 +105,7 @@ class TrackerDataManager:
         after = updated_meta.to_dict()
         metadata_patch = {key: value for key, value in after.items() if before.get(key) != value}
         if use_cache:
+            cache = tracker_metadata_cache_for(meta.base_dir, self.config)
             await cache.set(
                 tracker_name.lower(),
                 "torrent",
@@ -122,6 +135,27 @@ class TrackerDataManager:
             score += 10
         score += min(len(candidate.image_list), 10)
         return score
+
+    async def _cached_explicit_candidates(self, names: list[str], meta: Meta, skip_tracker_descriptions: bool) -> dict[str, tuple[str, Meta, int] | None]:
+        """Reuse positive and negative hits. Only a miss needs a live request."""
+        cached: dict[str, tuple[str, Meta, int] | None] = {}
+        for name in names:
+            # These two trackers use separate lookup methods, without this cache.
+            if name in {"BROADCASTHENET", "ANTHELION"} or name not in tracker_class_map:
+                continue
+            try:
+                entry = await self._cached_tracker_metadata(name, meta, skip_tracker_descriptions)
+                if entry is None:
+                    continue
+                if not entry["match"]:
+                    cached[name] = None
+                    continue
+                candidate = meta.copy()
+                candidate.update(entry["metadata"])
+                cached[name] = (name, candidate, self._candidate_score(meta, candidate))
+            except Exception as error:
+                logger.debug(f"Could not reuse cached metadata for {name}: {error}", extra={"markup": False})
+        return cached
 
     async def _collect_explicit_tracker_candidate(
         self,
@@ -175,7 +209,7 @@ class TrackerDataManager:
                 search_term,
                 search_file_folder,
                 skip_tracker_descriptions,
-                use_cache=True,
+                cache_checked=True,
             )
             if not match:
                 return None
@@ -390,15 +424,24 @@ class TrackerDataManager:
                     meta.trackers = []
 
                 available_trackers, waiting_trackers = await self.get_available_trackers(specific_tracker, base_dir, debug=meta.debug)
+                # Keep the original pool when some trackers are available. When all
+                # are cooling down, only uncached requests need to wait for a slot.
+                pool = available_trackers or specific_tracker
+                cached = await self._cached_explicit_candidates(pool, meta, skip_tracker_descriptions)
+                waiting_trackers = [(name, wait) for name, wait in waiting_trackers if name not in cached]
                 if waiting_trackers and not available_trackers:
                     wait_time = max(wait for _tracker, wait in waiting_trackers)
                     waiting_names = ", ".join(f"{tracker} ({wait:.1f}s)" for tracker, wait in waiting_trackers)
                     logger.info(f"[yellow]Waiting for tracker metadata candidate cooldowns: {waiting_names}[/yellow]")
                     await asyncio.sleep(wait_time)
-                    available_trackers, waiting_trackers = await self.get_available_trackers(specific_tracker, base_dir, debug=meta.debug)
+                    # Entries may expire or be filled by another run during the wait.
+                    available_trackers, waiting_trackers = await self.get_available_trackers(pool, base_dir, debug=meta.debug)
+                    cached = await self._cached_explicit_candidates(pool, meta, skip_tracker_descriptions)
+                    waiting_trackers = [(name, wait) for name, wait in waiting_trackers if name not in cached]
                     if waiting_trackers:
                         logger.warning("[yellow]Some tracker metadata candidates remain in cooldown and will not be queried.[/yellow]")
 
+                live_trackers = [name for name in available_trackers if name not in cached]
                 search_limit = self.default_config.get("tracker_search_concurrency", 4)
                 try:
                     semaphore = asyncio.Semaphore(max(1, int(search_limit)))
@@ -415,9 +458,9 @@ class TrackerDataManager:
                             skip_tracker_descriptions,
                         )
 
-                results = await asyncio.gather(*(collect(tracker_name) for tracker_name in available_trackers))
-                candidates = [result for result in results if result is not None]
-                for tracker_name in available_trackers:
+                results = await asyncio.gather(*(collect(tracker_name) for tracker_name in live_trackers))
+                candidates = [result for result in (*results, *cached.values()) if result is not None]
+                for tracker_name in live_trackers:
                     await self.save_tracker_timestamp(tracker_name, base_dir=base_dir)
 
                 selected_candidate = await self._choose_explicit_tracker_candidate(meta, candidates)
